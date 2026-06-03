@@ -58,7 +58,7 @@ class Wire:
         elif self.kind == "udp" and u.port and not u.path:
             self.io = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                self.io.bind((u.hostname or "0.0.0.0", u.port))
+                self.io.bind((u.hostname or "127.0.0.1", u.port))
             except OSError:
                 self.io.close()
                 raise
@@ -154,25 +154,9 @@ def decode(cache, t, m, meta):
             meta["chemistry"] = mav.enums["MAV_BATTERY_TYPE"][m.type].name.removeprefix(
                 "MAV_BATTERY_TYPE_"
             )
-        cache.put(
-            t,
-            voltage_v=sum(cells) / 1000 if cells else None,
-            current_a=m.current_battery / 100 if m.current_battery >= 0 else None,
-            remaining_pct=m.battery_remaining
-            if 0 <= m.battery_remaining <= 100
-            else None,
-        )
+        cache.battery(t, m, sum(cells))
     elif kind == "SYS_STATUS":
-        cache.put(
-            t,
-            voltage_v=m.voltage_battery / 1000
-            if 0 < m.voltage_battery < 65535
-            else None,
-            current_a=m.current_battery / 100 if m.current_battery >= 0 else None,
-            remaining_pct=m.battery_remaining
-            if 0 <= m.battery_remaining <= 100
-            else None,
-        )
+        cache.battery(t, m, m.voltage_battery)
     elif kind == "VIBRATION":
         mag = hypot(m.vibration_x, m.vibration_y, m.vibration_z)
         cache.put(t, vibration_m_s2=mag if numeric(mag) else None)
@@ -207,7 +191,6 @@ class Live(TelemetryAdapter):
         self.capabilities = 0
         self.start = monotonic()
         self.last_heartbeat = self.start
-        self.primary_time = -10
 
     @property
     @abstractmethod
@@ -275,10 +258,7 @@ class Live(TelemetryAdapter):
             if key in PARAMS[self.family]:
                 self.params[key] = m
         else:
-            if name == "BATTERY_STATUS" and m.id == 0:
-                self.primary_time = t
-            if name != "SYS_STATUS" or t - self.primary_time > 1.5:
-                decode(self.cache, t, m, self.meta)
+            decode(self.cache, t, m, self.meta)
 
     def discover(self, timeout):
         if self.link is None:
