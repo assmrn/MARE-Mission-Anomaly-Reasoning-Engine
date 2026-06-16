@@ -1,12 +1,20 @@
-"""Mount legacy commands only by explicit operator opt-in at startup."""
+"""One local SITL command boundary for the standalone and ASGI servers."""
 
+import json
+import math
 import os
 import secrets
+import threading
+from collections import deque
+from datetime import UTC, datetime
+from time import monotonic as clock
 
-from fastapi import Depends, Header, HTTPException
+from .px4 import Receiver, flight_mode, mav
 
 
 def mount(app, router):
+    from fastapi import Depends, Header, HTTPException
+
     token = os.getenv("MARE_CONTROL_TOKEN", "").strip()
     if os.getenv("MARE_ENABLE_CONTROL") != "1" or not token:
         return
@@ -18,3 +26,736 @@ def mount(app, router):
             raise HTTPException(status_code=401, detail="Bearer token required")
 
     app.include_router(router, dependencies=[Depends(authorize)])
+
+
+GCS, COMPONENT = 245, 190
+LEASE = 8
+EMERGENCY = {"emergency-hold", "emergency-land", "emergency-rtl", "kill"}
+MODES = {
+    "hold": (mav.MAV_CMD_DO_SET_MODE, "Hold"),
+    "land": (mav.MAV_CMD_NAV_LAND, "Land"),
+    "rtl": (mav.MAV_CMD_NAV_RETURN_TO_LAUNCH, "RTL"),
+}
+PARAMS = (
+    "MIS_TAKEOFF_ALT",
+    "NAV_DLL_ACT",
+    "NAV_RCL_ACT",
+    "COM_LOW_BAT_ACT",
+    "BAT_LOW_THR",
+    "BAT_CRIT_THR",
+    "BAT_EMERGEN_THR",
+    "SYS_AUTOSTART",
+    "BAT1_N_CELLS",
+)
+STREAMS = {
+    62: 4,
+    1: 2,
+    147: 2,
+    241: 5,
+    291: 5,
+    36: 5,
+    245: 2,
+    42: 2,
+    33: 5,
+    74: 5,
+    24: 2,
+}
+NAN = math.nan
+
+
+class Refusal(Exception):
+    def __init__(self, text, status=409, ack=None):
+        super().__init__(text)
+        self.status = status
+        self.ack = ack
+
+
+def require(condition, message="Invalid command parameters", code=422):
+    if not condition:
+        raise Refusal(message, code)
+
+
+def bounded(n, lo, hi):
+    require(type(n) in (int, float) and lo <= n <= hi)
+    return n
+
+
+def label(group, value):
+    item = mav.enums[group].get(value)
+    return item.name if item else f"{group}_{value}"
+
+
+def plan(points, pos):
+    require(
+        isinstance(points, list) and 2 <= len(points) <= 40 and pos,
+        "Need a position and 2–40 mission points",
+    )
+    for i, p in enumerate(points):
+        kind = (
+            "origin" if not i else "destination" if i == len(points) - 1 else "waypoint"
+        )
+        require(
+            isinstance(p, dict)
+            and set(p) == {"lat", "lng", "alt", "kind"}
+            and p["kind"] == kind
+        )
+        lat = bounded(p["lat"], -89.9, 89.9)
+        lon = bounded(p["lng"], -180, 180)
+        bounded(p["alt"], 2, 30)
+        distance = 111320 * math.hypot(
+            lat - pos["lat"], (lon - pos["lon"]) * math.cos(math.radians(pos["lat"]))
+        )
+        require(distance <= 500, "Each point must be within 500 m of the aircraft")
+    return points
+
+
+class Router:
+    """Single reader. Waiters release cv during ACKs. No background flight command queue."""
+
+    def __init__(self, port, state, token=None):
+        self.cv = threading.Condition()
+        self.rx = Receiver(port)
+        self.rx.observe = self.observe
+        self.state = state
+        self.token = token or None
+        self.tx = mav.MAVLink(self, srcSystem=GCS, srcComponent=COMPONENT)
+        self.sock = None
+        self.events = deque(maxlen=120)
+        self.serial = 0
+        self.lease = None
+        self.until = 0
+        self.session = None
+        self.generation = 0
+        self.active = None
+        self.challenge = None
+        self.uploaded = None
+        self.operation = None
+        self.pending = {}
+        self.replies = deque(maxlen=128)
+        self.epoch = 0
+        self.params = {}
+        self.streams = {}
+        self.last_mission = None
+        self.mission_since = None
+        self.mission_total = None
+        self.hb_sent = -10
+        self.watchdog = None
+        self.last_text = deque(maxlen=20)
+        self.chunks = {}
+        self.readback = False
+
+    def write(self, packet):
+        require(self.rx.peer, "PX4 disconnected", 503)
+        return self.sock.sendto(packet, self.rx.peer)
+
+    def log(self, text, severity=6, source="MARE"):
+        self.serial += 1
+        self.events.append(
+            dict(
+                id=self.serial,
+                at=datetime.now(UTC).isoformat(),
+                source=source,
+                text=text,
+                severity=severity,
+            )
+        )
+
+    def audit(self, command, params, session, result, **fields):
+        entry = dict(
+            at=datetime.now(UTC).isoformat(),
+            session=session,
+            system=self.rx.sid,
+            command=command,
+            params=params,
+            result=result,
+            **fields,
+        )
+        self.state.mkdir(parents=True, exist_ok=True)
+        with (self.state / "commands.jsonl").open("a", encoding="utf8") as out:
+            out.write(json.dumps(entry, allow_nan=False) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+        details = fields.get("ack") or fields.get("detail") or ""
+        self.log(
+            f"{session} · {command} · {result} {details}".strip(),
+            4 if result == "UNCONFIRMED" else 6,
+            "Audit",
+        )
+
+    def cancel(self):
+        if (self.active == "upload" or self.readback) and self.rx.peer:
+            try:
+                self.tx.mission_ack_send(self.rx.sid, 1, 15)
+            except OSError:
+                self.log("Mission cancellation message failed", 3)
+        self.readback = False
+        self.generation += 1
+        self.active = None
+        self.replies.clear()
+        self.cv.notify_all()
+
+    def lock(self, reason):
+        self.cancel()
+        self.lease = self.challenge = self.uploaded = None
+        self.until = 0
+        self.watchdog = reason
+        self.log(reason, 4)
+
+    def observe(self, m, now):
+        name = m.get_type()
+        if name == "HEARTBEAT":
+            if not self.operation:
+                self.operation = self.rx.peer
+                self.epoch += 1
+                self.log(f"PX4 system {self.rx.sid} connected on UDP {self.rx.port}")
+                self.cv.notify_all()
+            if flight_mode(m) in ("Mission", "Offboard"):
+                if self.mission_since is None:
+                    self.mission_since = now
+            else:
+                self.mission_since = None
+            if not m.base_mode & 128:
+                self.uploaded = None
+        elif name == "STATUSTEXT":
+            key = m.id
+            if key and m.chunk_seq:
+                previous = self.chunks.pop(key, None)
+                if not previous or previous[0] + 1 != m.chunk_seq:
+                    return
+                text = previous[1] + m.text
+            else:
+                text = m.text
+            if key and len(m.text.encode()) == 50 and len(text) < 1000:
+                if len(self.chunks) >= 16:
+                    self.chunks.clear()
+                self.chunks[key] = (m.chunk_seq, text)
+                return
+            self.log(text, m.severity, "PX4")
+            self.last_text.append((now, text, m.severity))
+        elif (
+            name == "PARAM_VALUE"
+            and m.param_id in PARAMS
+            and math.isfinite(m.param_value)
+        ):
+            import struct
+
+            value = m.param_value
+            if 1 <= m.param_type <= 6:
+                value = struct.unpack_from(
+                    "<" + "BbHhIi"[m.param_type - 1], struct.pack("<f", value)
+                )[0]
+            self.params[m.param_id] = value
+        elif name == "MISSION_CURRENT":
+            self.last_mission = now
+            self.mission_total = getattr(m, "total", 0)
+        elif name == "COMMAND_ACK" or name in (
+            "MISSION_REQUEST_INT",
+            "MISSION_COUNT",
+            "MISSION_ITEM_INT",
+            "MISSION_ACK",
+            "MISSION_REQUEST",
+        ):
+            if m.target_system not in (0, GCS) or m.target_component not in (
+                0,
+                COMPONENT,
+            ):
+                return
+            if name == "COMMAND_ACK":
+                if m.command in self.pending:
+                    self.pending[m.command].append(m.result)
+            elif (
+                (self.active == "upload" or self.readback)
+                and not m.mission_type
+                and m.target_system == GCS
+            ):
+                self.replies.append(m)
+        self.cv.notify_all()
+
+    def tick(self, now):
+        self.rx.expire(now)
+        if not self.rx.peer and self.operation:
+            self.epoch += 1
+            self.operation = self.last_mission = self.mission_since = (
+                self.mission_total
+            ) = None
+            self.params.clear()
+            self.streams.clear()
+            self.last_text.clear()
+            self.chunks.clear()
+            self.lock("PX4 heartbeat lost. Check onboard failsafes. Control locked.")
+        if self.lease and now >= self.until:
+            self.lock(
+                "Operator timeout. GCS heartbeat stopped. PX4 may still be flying."
+            )
+        if self.lease and now - self.hb_sent >= 1:
+            self.tx.heartbeat_send(
+                mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0, mav.MAV_STATE_ACTIVE
+            )
+            self.hb_sent = now
+
+    def status(self, now):
+        warnings = []
+        if self.watchdog:
+            warnings.append(self.watchdog)
+        if self.rx.peer:
+            if now - self.rx.last_hb > 2:
+                warnings.append("Stale PX4 heartbeat")
+            for key in PARAMS[1:-2]:
+                if key in self.params and self.params[key] <= 0:
+                    if key == "NAV_DLL_ACT" and self.params[key] == 0:
+                        warnings.append(
+                            "NAV_DLL_ACT disabled (0). No PX4 action on GCS link loss."
+                        )
+                    elif key == "COM_LOW_BAT_ACT" and self.params[key] == 0:
+                        warnings.append("COM_LOW_BAT_ACT warn-only (0).")
+                    else:
+                        warnings.append(key + " disabled or warn-only")
+            unknown = [k for k in PARAMS[1:-2] if k not in self.params]
+            if unknown:
+                warnings.append("Failsafe settings unverified: " + ", ".join(unknown))
+            if (
+                self.mission_since
+                and now - max(self.last_mission or 0, self.mission_since) > 4
+            ):
+                warnings.append(
+                    "Autonomy timeout: mission status stale. Verify PX4 mode."
+                )
+            if (
+                self.mission_since
+                and flight_mode(self.rx.frames["HEARTBEAT"][1]) == "Offboard"
+                and now - max(self.rx.companion or 0, self.mission_since) > 3
+            ):
+                warnings.append(
+                    "Offboard controller heartbeat unobserved or stale. Verify control link."
+                )
+        return dict(
+            enabled=bool(self.token),
+            unlocked=bool(self.lease),
+            warnings=warnings,
+            params=dict(self.params),
+            streams=dict(self.streams),
+            active=self.active,
+            uploaded=self.uploaded,
+            events=list(self.events),
+        )
+
+    def check(self, gen):
+        require(
+            self.rx.peer
+            and (
+                gen is None
+                or (gen == self.generation and self.lease and clock() < self.until)
+            ),
+            "Interrupted, expired or disconnected. Verify PX4 mode.",
+            409,
+        )
+
+    def send_cmd(self, gen, cmd, args, timeout=4):
+        self.check(gen)
+        require(
+            cmd not in self.pending or self.active in EMERGENCY,
+            "Command awaiting previous ACK",
+            409,
+        )
+        queue = self.pending[cmd] = deque(maxlen=16)
+        start = clock()
+        try:
+            self.tx.command_long_send(
+                self.rx.sid, 1, cmd, 0, *(args + [0] * (7 - len(args)))
+            )
+            deadline = start + timeout
+            while True:
+                self.check(gen)
+                if queue:
+                    value = queue.popleft()
+                    result = label("MAV_RESULT", value)
+                    if value == mav.MAV_RESULT_IN_PROGRESS:
+                        continue
+                    if value != mav.MAV_RESULT_ACCEPTED:
+                        if gen is not None:
+                            end = clock() + 0.45
+                            while clock() < end and self.generation == gen:
+                                self.cv.wait(max(0, end - clock()))
+                        details = list(
+                            dict.fromkeys(
+                                t
+                                for ts, t, s in self.last_text
+                                if ts >= start - 6 and (s <= 4 or ts >= start)
+                            )
+                        )
+                        context = (
+                            " | ".join(details[-4:])
+                            or "No recent PX4 STATUSTEXT. Check PX4 events."
+                        )
+                        raise Refusal(
+                            f"{label('MAV_CMD', cmd)} ({cmd}) COMMAND_ACK {result}. Recent PX4: {context}",
+                            409,
+                            result,
+                        )
+                    return start, result
+                if clock() >= deadline:
+                    raise Refusal(
+                        f"{label('MAV_CMD', cmd)} ({cmd}) COMMAND_ACK timeout. Outcome unknown. Check PX4 before retrying.",
+                        504,
+                        "TIMEOUT",
+                    )
+                self.cv.wait(max(0, deadline - clock()))
+        finally:
+            if self.pending.get(cmd) is queue:
+                del self.pending[cmd]
+
+    def confirm(self, gen, start, ack, expected):
+        while True:
+            self.check(gen)
+            t, hb = self.rx.frames["HEARTBEAT"]
+            actual = (
+                bool(hb.base_mode & 128) if type(expected) is bool else flight_mode(hb)
+            )
+            if t > start and actual == expected:
+                return dict(ack=ack, confirmed=actual)
+            if clock() - start >= 7:
+                raise Refusal(
+                    f"COMMAND_ACK {ack}. No telemetry confirmation for {expected}. Observed {actual}.",
+                    504,
+                    ack,
+                )
+            self.cv.wait(0.15)
+
+    def upload(self, gen, points):
+        self.replies.clear()
+        sid = self.rx.sid
+        self.uploaded = None
+        sent = set()
+
+        def count():
+            self.tx.mission_count_send(sid, 1, len(points))
+
+        def item(seq):
+            p = points[seq]
+            self.tx.mission_item_int_send(
+                sid,
+                1,
+                seq,
+                mav.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+                mav.MAV_CMD_NAV_WAYPOINT,
+                int(seq == 0),
+                1,
+                0,
+                2,
+                0,
+                NAN,
+                round(p["lat"] * 1e7),
+                round(p["lng"] * 1e7),
+                p["alt"],
+            )
+
+        deadline = clock() + 25
+        last = None
+        retries = 0
+        count()
+        while clock() < deadline:
+            self.check(gen)
+            if not self.replies and not self.cv.wait_for(
+                lambda: self.replies or gen != self.generation, 1
+            ):
+                self.check(gen)
+                retries += 1
+                if retries > 3:
+                    break
+                count() if last is None else item(last)
+                continue
+            self.check(gen)
+            if not self.replies:
+                continue
+            m = self.replies.popleft()
+            if m.get_type() == "MISSION_ACK":
+                result = label("MAV_MISSION_RESULT", m.type)
+                if m.type or len(sent) != len(points):
+                    raise Refusal(
+                        "MISSION_ACK " + result + " or incomplete transfer", 409, result
+                    )
+                self.uploaded = points
+                return dict(ack=result, confirmed=len(sent))
+            require(
+                m.get_type() == "MISSION_REQUEST_INT",
+                "PX4 did not request MISSION_ITEM_INT",
+                409,
+            )
+            require(
+                m.seq <= len(sent) and m.seq < len(points),
+                "Invalid mission request sequence",
+                409,
+            )
+            last = m.seq
+            retries = 0
+            sent.add(last)
+            item(last)
+        raise Refusal("Mission handshake timeout. Verify PX4 plan.", 504, "TIMEOUT")
+
+    def verify_plan(self, gen, points):
+        """Don't start a same-length replacement plan from a different GCS."""
+        self.replies.clear()
+        self.readback = True
+        sid = self.rx.sid
+        end = clock() + 12
+        for seq in range(-1, len(points)):
+            self.check(gen)
+            if seq < 0:
+                self.tx.mission_request_list_send(sid, 1)
+            else:
+                self.tx.mission_request_int_send(sid, 1, seq)
+            self.cv.wait_for(
+                lambda: self.replies or gen != self.generation,
+                min(2, max(0, end - clock())),
+            )
+            self.check(gen)
+            require(
+                self.replies, "Mission readback timed out. Re-upload to verify.", 504
+            )
+            m = self.replies.popleft()
+            if seq < 0:
+                require(
+                    m.get_type() == "MISSION_COUNT" and m.count == len(points),
+                    "Mission count changed",
+                    409,
+                )
+            else:
+                p = points[seq]
+                require(
+                    m.get_type() == "MISSION_ITEM_INT"
+                    and m.seq == seq
+                    and m.command == mav.MAV_CMD_NAV_WAYPOINT
+                    and m.frame in (3, 6)
+                    and m.autocontinue
+                    and abs(m.x - round(p["lat"] * 1e7)) <= 1
+                    and abs(m.y - round(p["lng"] * 1e7)) <= 1
+                    and abs(m.z - p["alt"]) < 0.01
+                    and m.param1 == 0
+                    and abs(m.param2 - 2) < 0.01
+                    and m.param3 == 0
+                    and math.isnan(m.param4),
+                    f"Mission item {seq} changed. Re-upload before starting.",
+                    409,
+                )
+        self.tx.mission_ack_send(sid, 1, 0)
+        self.readback = False
+
+    def ready_to_start(self, gen, points):
+        self.check(gen)
+        fresh = self.rx.snapshot()["vehicle"]
+        require(
+            fresh
+            and fresh["armed"]
+            and fresh["flight_mode"] in ("Hold", "Position")
+            and fresh["telemetry"]["phase"] in ("FLIGHT", "HOVER"),
+            "Flight state changed. Check PX4 before starting.",
+            409,
+        )
+        require(points == self.uploaded, "Upload this draft first", 409)
+        plan(points, fresh["position"])
+
+    def start_mission(self, gen, points):
+        # PX4 custom AUTO.MISSION. Never retry on denial, timeout or ambiguity.
+        self.ready_to_start(gen, points)
+        self.verify_plan(gen, points)
+        self.ready_to_start(gen, points)
+        cmd = mav.MAV_CMD_DO_SET_MODE
+        args = [mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4, 4]
+        self.audit("start", {"mode_args": args}, self.session, "SENDING", mav_cmd=cmd)
+        started, ack = self.send_cmd(gen, cmd, args)
+        return dict(**self.confirm(gen, started, ack, "Mission"), mav_cmd=cmd)
+
+    def execute(self, gen, action, p, v):
+        armed = v["armed"]
+        phase = v["telemetry"]["phase"]
+        pos = v["position"]
+        base = action.removeprefix("emergency-")
+        if action == "start":
+            return self.start_mission(gen, p["points"])
+        if action == "upload":
+            require(
+                armed
+                and phase in ("FLIGHT", "HOVER")
+                and v["flight_mode"] in ("Hold", "Position"),
+                "Use airborne Hold before mission upload",
+                409,
+            )
+            return self.upload(gen, plan(p.get("points"), pos))
+        if action in ("arm", "disarm", "kill"):
+            if action != "kill":
+                require(
+                    phase == "GROUND" and armed == (action == "disarm"),
+                    "Check arming state and landed telemetry",
+                    409,
+                )
+            expected = action == "arm"
+            cmd = mav.MAV_CMD_COMPONENT_ARM_DISARM
+            args = [int(expected), 21196 if action == "kill" else 0]
+        elif action == "takeoff":
+            require(
+                armed and phase == "GROUND" and pos,
+                "Require armed, landed PX4 with a fresh position",
+                409,
+            )
+            alt = bounded(
+                p.get("altitude_m", self.params.get("MIS_TAKEOFF_ALT")), 2, 30
+            )
+            cmd = mav.MAV_CMD_NAV_TAKEOFF
+            expected = "Takeoff"
+            args = [0, 0, 0, NAN, NAN, NAN, pos["amsl_m"] - pos["relative_m"] + alt]
+        else:
+            if action in ("pause", "abort"):
+                base = "hold"
+            cmd, expected = MODES[base]
+            args = [0, 0, 0, NAN, NAN, NAN, NAN] if base in ("land", "hold") else []
+        if action in EMERGENCY or action in ("abort", "land", "rtl", "disarm"):
+            self.uploaded = None
+        if cmd == mav.MAV_CMD_DO_SET_MODE:
+            args = [mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4, 3]  # PX4 AUTO.LOITER
+        started, ack = self.send_cmd(gen, cmd, args)
+        return self.confirm(gen, started, ack, expected)
+
+    def dispatch(self, action, p, authorization="", lease=""):
+        """Return (HTTP status, public JSON). Never log credentials, even on failure."""
+        with self.cv:
+            session = self.session
+            gen = None
+            audited = False
+            params = {}
+            try:
+                require(self.token, "Read-only bridge", 403)
+                require(
+                    secrets.compare_digest(
+                        (authorization or "").encode(),
+                        ("Bearer " + self.token).encode(),
+                    ),
+                    "Bearer required",
+                    401,
+                )
+                now = clock()
+                self.tick(now)
+                require(isinstance(p, dict))
+                if action == "unlock":
+                    require(p == {"sitl": True} and p["sitl"] is True)
+                    require(
+                        self.rx.peer and self.rx.sid != GCS and not self.lease,
+                        "Need fresh PX4 and no current operator",
+                        409,
+                    )
+                    session = secrets.token_hex(6)
+                    self.audit(action, {}, session, "UNLOCK")
+                    self.session = session
+                    self.lease = secrets.token_urlsafe(32)
+                    self.until = now + LEASE
+                    self.watchdog = None
+                    self.hb_sent = -10
+                    self.tick(now)
+                    self.log("Local SITL control unlocked")
+                    return 200, dict(lease=self.lease)
+                require(
+                    self.lease
+                    and secrets.compare_digest(
+                        self.lease.encode(), (lease or "").encode()
+                    ),
+                    "Operator locked or expired",
+                    403,
+                )
+                if action in ("pulse", "lock", "prepare-kill"):
+                    if action == "prepare-kill":
+                        require(
+                            p == {"accept_crash": True} and p["accept_crash"] is True
+                        )
+                        self.audit(action, {}, session, "WARNING_ACCEPTED")
+                        self.challenge = (secrets.token_urlsafe(24), now + 15)
+                        return 200, dict(challenge=self.challenge[0])
+                    require(not p)
+                    if action == "lock":
+                        self.lock("Operator locked control")
+                        self.audit(action, {}, session, "LOCK")
+                    else:
+                        self.until = now + LEASE
+                    return 200, dict(ok=True)
+                require(
+                    action
+                    in EMERGENCY
+                    | set(MODES)
+                    | {"arm", "disarm", "takeoff", "upload", "start", "pause", "abort"},
+                    "Unknown command",
+                    404,
+                )
+                if action == "kill":
+                    challenge, self.challenge = self.challenge, None
+                    require(
+                        challenge
+                        and now < challenge[1]
+                        and p == {"challenge": challenge[0], "phrase": "KILL MOTORS"},
+                        "Two-step confirmation required",
+                        403,
+                    )
+                    params = {"force": True}
+                elif action == "takeoff":
+                    require(set(p) <= {"altitude_m"})
+                    params = {
+                        "altitude_m": bounded(
+                            p.get("altitude_m", self.params.get("MIS_TAKEOFF_ALT")),
+                            2,
+                            30,
+                        )
+                    }
+                elif action in ("upload", "start"):
+                    require(set(p) == {"points"})
+                    params = {
+                        "points": plan(
+                            p["points"],
+                            (self.rx.snapshot().get("vehicle") or {}).get("position"),
+                        )
+                    }
+                else:
+                    require(not p)
+                require(
+                    not self.active or action in EMERGENCY,
+                    "Busy. Use an emergency override.",
+                    409,
+                )
+                v = self.rx.snapshot()["vehicle"]
+                require(v and self.lease, "PX4 heartbeat stale", 503)
+                self.challenge = None
+                self.audit(action, params, session, "REQUESTED")
+                audited = True
+                if self.active:
+                    self.cancel()
+                self.generation += 1
+                gen = self.generation
+                self.active = action
+                self.until = clock() + LEASE
+                result = self.execute(gen, action, p, v)
+                self.audit(action, params, session, "CONFIRMED", **result)
+                self.log(f"{action}: {result['ack']} · confirmed {result['confirmed']}")
+                return 200, result
+            except (Refusal, OSError, ValueError) as e:
+                err = (
+                    e
+                    if isinstance(e, Refusal)
+                    else Refusal("I/O or audit error. Verify PX4 state.", 503)
+                )
+                if audited:
+                    if gen == self.generation and (action == "upload" or self.readback):
+                        self.uploaded = None
+                        self.cancel()
+                    self.log(f"{action}: {err}", 3)
+                    try:
+                        self.audit(
+                            action,
+                            params,
+                            session,
+                            "UNCONFIRMED",
+                            ack=err.ack,
+                            detail=str(err),
+                        )
+                    except (OSError, ValueError):
+                        self.log("Audit unavailable. Verify PX4 state.", 2)
+                return err.status, dict(detail=str(err), ack=err.ack)
+            finally:
+                if gen == self.generation:
+                    self.active = None
+                    self.cv.notify_all()
