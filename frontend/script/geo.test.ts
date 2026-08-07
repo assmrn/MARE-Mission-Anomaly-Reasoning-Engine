@@ -1,7 +1,7 @@
-// Run with: npx tsx src/lib/geo.test.ts
+// Run with: node script/geo.test.ts
 // Plain assertions, no test framework needed — this is deliberately simple
 // enough to read as documentation of the yaw convention, not just verify it.
-import { computeCameraBearing, normalizeBearing, destinationPoint, buildFovConePolygon } from "../src/lib/geo";
+import { computeCameraBearing, normalizeBearing, destinationPoint, buildFovConePolygon } from "../src/lib/geo.ts";
 import * as process from "process";
 
 let passed = 0;
