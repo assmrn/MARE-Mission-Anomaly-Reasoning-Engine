@@ -1,0 +1,4 @@
+# Keep the exact built bytes when checking out Pages assets on Windows.
+docs/assets/* -text -diff linguist-generated=true
+docs/index.html -text linguist-generated=true
+docs/mare-px4.zip binary linguist-generated=true
