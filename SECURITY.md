@@ -9,11 +9,17 @@ The standalone monitor starts no HTTP service. Live discovery requests
 parameters, version and stream intervals. Changing message rates uses link
 bandwidth. Use offline replay if you need strictly passive operation.
 
-The separate legacy FastAPI application omits its command router unless
-both MARE_ENABLE_CONTROL=1 and a nonblank MARE_CONTROL_TOKEN are present
-when the process starts. Requests then require an Authorization Bearer
-header. Keep it disabled. Legacy commands include motor kill. Restrict any
-development use to isolated simulation. Never expose the old backend publicly.
+The [local SITL console](SITL.md) runs a separate loopback-only bridge.
+Keep it off public interfaces and never proxy a real aircraft to it.
+Only use it on a trusted, isolated host. A process on that host can
+impersonate UDP traffic. The ZIP requires --enable-control and a private
+control token. The optional ASGI service requires MARE_ENABLE_CONTROL=1
+and MARE_CONTROL_TOKEN. Both also require an explicit operator unlock,
+a short-lived lease and a bearer on every command. Public web pairing
+only reads telemetry. Protect terminal output, browser storage, flight
+coordinates, audit logs and credentials. The JSONL audit is append-only
+in the application and writable by the account owner. Never expose
+the service over a tunnel or disable PX4 failsafes for this console.
 Do not commit environment files, profiles, raw logs or dashboard snapshots.
 
 Report vulnerabilities privately using GitHub's **Report a vulnerability**
@@ -21,3 +27,11 @@ feature if enabled on this repository. Otherwise contact the maintainer
 privately to arrange disclosure. Do not put exploit details or secrets
 in public issues. Include the affected commit, redacted reproduction,
 impact and proposed mitigation. No release has a safety certification.
+
+Keep operator tokens out of URLs and static builds. Treat the entire
+`https://assmrn.github.io` origin as trusted when pairing a public viewer.
+The viewer can read position, recent logs and mission points. Only pair
+with a trusted build. The local console stores drafts in browser storage.
+Weather and Copilot send rounded GPS coordinates to Open-Meteo. If Gemini
+is configured, submitted questions and selected telemetry and logs go to
+the provider. See [data handling](SITL.md#live-services-and-privacy).
