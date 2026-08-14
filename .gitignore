@@ -9,3 +9,5 @@ build/
 *.ulg
 *.bin
 .env
+.venv-win/
+.venv-gz/
