@@ -89,8 +89,8 @@ class MAVSDKService:
 
     async def _connect_once(self):
         try:
-            log.info("Connecting via udpin://0.0.0.0:14540 …")
-            await self.drone.connect(system_address="udpin://0.0.0.0:14540")
+            log.info("Connecting via udpin://127.0.0.1:14540 …")
+            await self.drone.connect(system_address="udpin://127.0.0.1:14540")
         except Exception as exc:
             log.error(f"drone.connect() raised: {exc}")
 
@@ -248,58 +248,6 @@ class MAVSDKService:
 
     # ── Action commands ────────────────────────────────────────────
     # (These remain completely unchanged as they are correct)
-
-    async def arm(self):
-        await self.drone.action.arm()
-
-    async def disarm(self):
-        await self.drone.action.disarm()
-
-    async def takeoff(self, altitude_m: float = 10.0):
-        await self.drone.action.set_takeoff_altitude(altitude_m)
-        await self.drone.action.takeoff()
-
-    async def land(self):
-        await self.drone.action.land()
-
-    async def hold(self):
-        await self.drone.action.hold()
-
-    async def rtl(self):
-        await self.drone.action.return_to_launch()
-
-    async def goto(self, lat: float, lng: float, alt_m: float, yaw_deg: float = float("nan")):
-        await self.drone.action.goto_location(lat, lng, alt_m + 0.0, yaw_deg)
-
-    async def upload_mission(self, waypoints: list[dict]):
-        items = []
-        for wp in waypoints:
-            items.append(MissionItem(
-                latitude_deg=float(wp["lat"]),
-                longitude_deg=float(wp["lng"]),
-                relative_altitude_m=float(wp.get("alt", 20.0)),
-                speed_m_s=float(wp.get("speed", 10.0)),
-                is_fly_through=True,
-                gimbal_pitch_deg=0.0,
-                gimbal_yaw_deg=0.0,
-                camera_action=MissionItem.CameraAction.NONE,
-                loiter_time_s=0.0,
-                camera_photo_interval_s=0.0,
-                acceptance_radius_m=2.0,
-                yaw_deg=float("nan"),
-                camera_photo_distance_m=0.0,
-                vehicle_action=MissionItem.VehicleAction.NONE,
-            ))
-        await self.drone.mission.upload_mission(MissionPlan(items))
-
-    async def start_mission(self):
-        await self.drone.action.hold()
-        await asyncio.sleep(1)
-        await self.drone.mission.start_mission()
-
-    async def emergency_stop(self):
-        await self.drone.action.kill()
-
 
 # ── Module-level singleton (imported by app.py) ────────────────────
 mavsdk_service = MAVSDKService()
