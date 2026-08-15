@@ -5,7 +5,16 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from math import isfinite
 
-PHASES = ("UNKNOWN", "GROUND", "TAKEOFF", "FLIGHT", "CLIMB", "DESCENT", "LANDING")
+PHASES = (
+    "UNKNOWN",
+    "GROUND",
+    "TAKEOFF",
+    "FLIGHT",
+    "HOVER",
+    "CLIMB",
+    "DESCENT",
+    "LANDING",
+)
 CHANNELS = (
     "voltage_v",
     "current_a",
@@ -90,6 +99,22 @@ class Cache:
 
     def __init__(self):
         self.values = {}
+        self.batteries = {}
+
+    def battery(self, t, m, mv):
+        """Each fresh pack-0 field has priority over its independent SYS fallback."""
+        self.batteries[m.get_type()] = (
+            t,
+            {
+                "voltage_v": mv / 1000 if mv and mv != 65535 else None,
+                "current_a": m.current_battery / 100
+                if m.current_battery >= 0
+                else None,
+                "remaining_pct": m.battery_remaining
+                if 0 <= m.battery_remaining <= 100
+                else None,
+            },
+        )
 
     def put(self, t, **changes):
         for k, v in changes.items():
@@ -101,6 +126,10 @@ class Cache:
             for k, (s, v) in self.values.items()
             if 0 <= t - s <= (3 if k == "phase" else 1.5) and v is not None
         }
+        for src in ("SYS_STATUS", "BATTERY_STATUS"):
+            when, fields = self.batteries.get(src, (-10, {}))
+            if 0 <= t - when <= 1.5:
+                data.update({k: v for k, v in fields.items() if v is not None})
         motors = {int(k[1:]): data.pop(k) for k in list(data) if k.startswith("#")}
         if motors:
             data["rpm"] = tuple(motors.get(i) for i in range(max(motors) + 1))

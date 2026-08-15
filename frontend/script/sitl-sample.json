@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "udp_port": 14540,
+  "vehicle": {
+    "system_id": 1,
+    "heartbeat_age_ms": 610,
+    "armed": false,
+    "flight_mode": "Hold",
+    "position": {
+      "lat": 47.3977433,
+      "lon": 8.5455942,
+      "relative_m": 0.0,
+      "amsl_m": 489.44,
+      "speed_ms": 0.01,
+      "heading_deg": 0.89
+    },
+    "hdop": 0.7,
+    "fix": 3,
+    "satellites": 10,
+    "telemetry": {
+      "time_s": 1307.211285571,
+      "phase": "GROUND",
+      "voltage_v": 16.2,
+      "current_a": null,
+      "remaining_pct": 100,
+      "command": 0.0,
+      "rpm": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "vibration_m_s2": 0.10570367544535589
+    },
+    "assessment": {
+      "calibration": "uncalibrated: using conservative defaults",
+      "coverage": "1/5",
+      "rules": {
+        "charge": "IN_RANGE",
+        "power": "UNKNOWN",
+        "sag": "UNKNOWN",
+        "propulsion": "UNKNOWN",
+        "vibration": "UNKNOWN"
+      },
+      "unknown_reasons": {
+        "power": "missing or stale: current_a",
+        "sag": "missing or stale: current_a",
+        "propulsion": "no baseline for this phase",
+        "vibration": "no baseline for this phase"
+      }
+    },
+    "cells": 4,
+    "pwm": {
+      "1": 900,
+      "2": 900,
+      "3": 900,
+      "4": 900,
+      "5": 900,
+      "6": 900,
+      "7": 900,
+      "8": 900,
+      "9": 900,
+      "10": 900,
+      "11": 900,
+      "12": 900,
+      "13": 900,
+      "14": 900,
+      "15": 900,
+      "16": 900
+    },
+    "loss_pct": 0.0,
+    "rtt_ms": 0.26,
+    "mission": {
+      "current": 0,
+      "total": 3,
+      "reached": null,
+      "wp_dist": null,
+      "elapsed_s": null,
+      "eta_s": null,
+      "progress": 0
+    }
+  },
+  "state": "connected"
+}

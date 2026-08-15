@@ -17,7 +17,7 @@ class TelemetryReceiver:
     async def connect(self):
         print("Connecting to PX4...")
 
-        await self.drone.connect(system_address="udpin://0.0.0.0:14540")
+        await self.drone.connect(system_address="udpin://127.0.0.1:14540")
 
         async for state in self.drone.core.connection_state():
             if state.is_connected:

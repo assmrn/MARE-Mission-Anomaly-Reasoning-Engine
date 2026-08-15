@@ -36,13 +36,14 @@ class Window:
         self.values = deque()
         self.phase = None
 
-    def rms(self, x):
+    def rms(self, x, *, observe=True):
         if x.phase != self.phase or x.vibration_m_s2 is None:
             self.phase = x.phase
             self.values.clear()
         if x.vibration_m_s2 is None:
             return None
-        self.values.append((x.time_s, x.vibration_m_s2**2))
+        if observe:
+            self.values.append((x.time_s, x.vibration_m_s2**2))
         while self.values and self.values[0][0] < x.time_s - 1:
             self.values.popleft()
         if len(self.values) < 2:
@@ -152,12 +153,12 @@ class Monitor:
             else {}
         )
 
-    def assess(self, x):
+    def assess(self, x, *, observe=True):
         limits = self.phases.get(x.phase, {})
         keys = x.channels() & self.profile.enabled
         states = {}
         reasons = {}
-        rms = self.window.rms(x)
+        rms = self.window.rms(x, observe=observe)
         for name, required in RULES.items():
             missing = sorted(required - keys)
             model = limits.get(name)

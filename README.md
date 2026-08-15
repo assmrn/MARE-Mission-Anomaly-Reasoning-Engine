@@ -6,14 +6,14 @@ channel-aware anomaly indications and a local status display. It does
 not certify airworthiness, establish root cause or fly the aircraft.
 
 Start with [tested and untested targets](SUPPORTED_HARDWARE.md).
-Physical controllers and SITL have not been validated here. DJI and other
+Physical controllers have not been validated here. DJI and other
 non-MAVLink drones are unsupported. The older web and vision prototypes
 in the original repository are separate from this monitor. They contain
 simulated data and are excluded from the wheel and Docker image.
 
 ## Install
 
-Use Python 3.11–3.13. The wheel and image names below describe the
+Use Python 3.12–3.14 for the console. The wheel and image names below describe the
 v0.1.0 release workflow. Until the release is published, build locally.
 
 ### 1. pip
@@ -47,7 +47,7 @@ and destination are reachable from the container.
 
 ### 3. Clone and run
 
-After the monitor changes have been merged, clone the repository. With
+Clone the repository. With
 the standalone source bundle, start in its extracted root instead.
 
 ```sh
@@ -58,6 +58,23 @@ python -m venv .venv
 python -m pip install -e .
 mare --help
 ```
+
+## Local PX4 SITL console
+
+From the repository root in the same WSL distribution as PX4 SITL, run
+`python3 docs/mare-px4.zip --state .mare` and open [localhost](http://localhost:8765/).
+The separate [GitHub Pages viewer](https://assmrn.github.io/MARE-Mission-Anomaly-Reasoning-Engine/)
+supports demo mode and paired read-only monitoring. The local console adds live
+diagnostics, baseline recording, mission planning, flight history, optional
+Gazebo RGB/depth, weather and explanatory Copilot. Missing current or RPM
+stays unknown. Weather and optional Gemini use external services.
+
+Use the [build and flight verification guide](SITL.md) for the separate
+Mission Ops Console and Python ZIP. The default session is read-only.
+Only the local simulator bridge with explicit opt-in, a private bearer
+and an unlocked operator lease can send flight commands. Never forward
+a physical vehicle to this bridge. Hosted pairing remains read-only.
+The GitHub Pages demo, CLI wheel and monitor container do not grant control.
 
 ## No hardware required
 
@@ -91,8 +108,9 @@ mare connect --url udp://:14540 --state .mare/sitl --dashboard .mare/sitl/status
 
 The first command prints observed messages, missing channels and the YAML
 profile. The second writes JSON lines until Ctrl+C. Open the status file
-locally. The blank host listens on all IPv4 interfaces. Use
-`udp://127.0.0.1:14540` when the simulator is on loopback. Each heartbeat
+locally. A blank UDP host binds to IPv4 loopback (`127.0.0.1`). For a
+trusted external telemetry source, specify the receiving interface address
+explicitly and restrict inbound traffic with the host firewall. Each heartbeat
 and observation window defaults to five seconds. Increase `--timeout` on
 slow links. A missing heartbeat fails the command. Reconnect after a
 transport interruption or after enabling additional streams.
@@ -117,10 +135,8 @@ mare connect --url tcp://host:5760 --state .mare/tcp
 Replace the TCP hostname, serial path and baud with the actual endpoint.
 Use a dedicated port and the least OS privileges needed. Do not run as
 root to fix serial permissions. See [security policy](SECURITY.md).
-No HTTP routes are exposed by the monitor. The separate legacy FastAPI
-command router requires both MARE_ENABLE_CONTROL=1 and a nonblank
-MARE_CONTROL_TOKEN at startup, then a matching Bearer token per request.
-Keep it disabled. Its commands are outside the scope of the monitor.
+The CLI starts no HTTP service. [The optional simulator service](SITL.md)
+shares one command router with the ZIP and is excluded from the monitor wheel.
 
 ## Discovery and editable VehicleProfile
 
@@ -169,7 +185,7 @@ This is a monitoring heuristic. It cannot detect all frozen onboard sensors.
 Supply one to three nominal flights from the same configuration. Repeat
 `--url` once per flight in one invocation. Each live URL records a bounded
 window of the specified duration. The user must supply separately verified
-nominal flight segments. No command launches a mission or validates that
+nominal flight segments. No CLI monitoring command launches a mission or validates that
 a recording was nominal. Prefer replays for multiple flights.
 
 ```sh

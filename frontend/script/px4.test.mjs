@@ -1,0 +1,113 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readLink, usePx4, pair, disconnect } from "../src/services/px4.ts";
+import fs from "node:fs";
+const sample = JSON.parse(
+  fs.readFileSync(new URL("./sitl-sample.json", import.meta.url), "utf8"),
+);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+test("Actual SIH telemetry matches the UI contract", () => {
+  const { vehicle: v } = readLink(sample);
+  assert.equal(v.system_id, 1);
+  assert.equal(v.armed, false);
+  assert.ok(v.position.lat > 47);
+  assert.ok(v.telemetry.voltage_v > 0);
+  assert.equal(v.assessment.rules.propulsion, "UNKNOWN");
+});
+test("No live state from malformed, missing, or stale telemetry", () => {
+  for (const v of [
+    null,
+    { ...sample.vehicle, heartbeat_age_ms: 3001 },
+    { ...sample.vehicle, system_id: 0 },
+    { ...sample.vehicle, position: { ...sample.vehicle.position, lat: 93 } },
+  ]) {
+    assert.throws(() => readLink({ ...sample, vehicle: v }));
+  }
+  assert.throws(() => readLink({ ...sample, state: "waiting" }));
+});
+test("Expiry drops fields and does not restore demo readings on error", async (t) => {
+  const late = {
+    ...sample,
+    vehicle: { ...sample.vehicle, heartbeat_age_ms: 2830 },
+  };
+  t.mock.method(globalThis, "fetch", async () => Response.json(late));
+  try {
+    pair("test");
+    await sleep(20);
+    assert.equal(usePx4.getState().state, "connected");
+    await sleep(190);
+    assert.equal(usePx4.getState().state, "lost");
+    assert.equal(usePx4.getState().vehicle, null);
+    assert.deepEqual(usePx4.getState().history, []);
+    globalThis.fetch.mock.mockImplementation(
+      async () => new Response(null, { status: 401 }),
+    );
+    pair("wrong");
+    await sleep(25);
+    assert.equal(usePx4.getState().state, "error");
+    assert.equal(usePx4.getState().vehicle, null);
+  } finally {
+    disconnect();
+  }
+});
+test("Disconnect discards pending responses", async (t) => {
+  let answer;
+  t.mock.method(
+    globalThis,
+    "fetch",
+    () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+  );
+  pair("test");
+  disconnect();
+  answer(Response.json(sample));
+  await sleep(25);
+  assert.equal(usePx4.getState().state, "demo");
+  assert.equal(usePx4.getState().vehicle, null);
+});
+
+test("Plot bridges only short, bracketed jitter without changing source observations", async () => {
+  const { chart } = await import("../src/services/px4.ts");
+  const data = [0, 500, 1000, 2100, 3300, 4000].map((t, i) => ({
+    t,
+    powerW: [0, null, 100, null, 60, null][i],
+  }));
+  assert.deepEqual(
+    chart(data, "powerW").map((x) => x.powerW),
+    [0, 50, 100, null, 60, null],
+  );
+  assert.equal(data[1].powerW, null);
+});
+test("Only persisted draft geometry returns after planner reload", async () => {
+  const values = new Map();
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (k) => values.get(k),
+      setItem: (k, v) => values.set(k, v),
+    },
+  });
+  const { useMissionStore } =
+    await import("../src/store/missionStore.ts?first");
+  for (const kind of ["origin", "waypoint", "destination"])
+    useMissionStore.getState().placePoint(kind, 47, 8);
+  const { useMissionStore: next } =
+    await import("../src/store/missionStore.ts?reload");
+  assert.deepEqual(
+    next.getState().points.map((x) => x.kind),
+    ["origin", "waypoint", "destination"],
+  );
+  assert.equal(next.getState().status, "PLANNED");
+  delete globalThis.localStorage;
+});
+test("Public and demo clients cannot submit controls", async (t) => {
+  const { unlock, command } = await import("../src/services/px4.ts");
+  const network = t.mock.method(globalThis, "fetch", async () => {
+    throw Error("network reached");
+  });
+  await assert.rejects(unlock("ignored"), /local/);
+  await assert.rejects(command("arm"), /Unlock/);
+  assert.equal(network.mock.callCount(), 0);
+});

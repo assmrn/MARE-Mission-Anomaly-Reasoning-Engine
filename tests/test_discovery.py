@@ -149,6 +149,18 @@ class Discovery(unittest.TestCase):
         a.last_heartbeat = time.monotonic() - 5
         self.assertFalse(next(a.samples()).channels())
 
+    def test_udp_defaults_to_loopback_and_respects_explicit_bind(self):
+        for host in ("", "192.0.2.7"):
+            with (
+                self.subTest(host=host),
+                patch("mare.adapters.live.socket.socket") as opened,
+            ):
+                wire = Wire(f"udp://{host}:14540", 1)
+                opened.return_value.bind.assert_called_once_with(
+                    (host or "127.0.0.1", 14540)
+                )
+                wire.close()
+
     def test_udp_discovery(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as source:
             source.bind(("127.0.0.1", 0))
