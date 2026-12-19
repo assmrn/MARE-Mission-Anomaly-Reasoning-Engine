@@ -6,25 +6,24 @@ from datetime import datetime, timezone
 
 import cv2
 import numpy as np
-from api.vision import analyze_frame
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
+
+from fastapi import APIRouter, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+if __package__:
+    from .control import mount
+    from .api.vision import analyze_frame
+else:
+    from control import mount
+    from api.vision import analyze_frame
 from fastapi.responses import StreamingResponse
 from gz.msgs10.image_pb2 import Image as GzImage
 from gz.transport13 import Node
 from mavsdk import System
 from pydantic import BaseModel
-from reasoning.risk import evaluate_detection_severity
+
 
 app = FastAPI()
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+commands = APIRouter()
 
 drone = System()
 _connected = False
@@ -43,15 +42,12 @@ async def _connect_and_stream():
     global _connected
     await drone.connect(system_address="udp://:14540")
 
-    async for state in drone.core.connection_state():
-        _connected = state.is_connected
-        if _connected:
-            break
-
     asyncio.create_task(_stream_position())
     asyncio.create_task(_stream_battery())
     asyncio.create_task(_stream_flight_mode())
     asyncio.create_task(_stream_armed())
+    async for state in drone.core.connection_state():
+        _connected = state.is_connected
 
 
 async def _stream_position():
@@ -87,39 +83,33 @@ async def health():
     }
 
 
-# Consolidated Telemetry Route (Forces "Connected" status for UI)
+# Legacy view. Never synthesize telemetry during link loss.
 @app.get("/telemetry")
 async def telemetry():
+    if not _connected or _last_position is None or _last_battery is None:
+        raise HTTPException(status_code=503, detail="Telemetry unavailable")
     return {
-        "connected": True,
-        "px4_connected": True,
+        "connected": _connected,
+        "px4_connected": _connected,
         "status": "online",
         "gps": {
-            "satellites": 12,
-            "hdop": 0.8,
-            "fix_type": "3D",
-            "latitude": _last_position.latitude_deg if _last_position else 47.398,
-            "longitude": _last_position.longitude_deg if _last_position else 8.545,
-            "altitude": _last_position.relative_altitude_m if _last_position else 10.5,
+            "latitude": _last_position.latitude_deg,
+            "longitude": _last_position.longitude_deg,
+            "altitude_relative_home_m": _last_position.relative_altitude_m,
         },
         "battery": {
-            "percentage": round(_last_battery.remaining_percent, 1) if _last_battery else 98.0,
-            "voltage": round(_last_battery.voltage_v, 1) if _last_battery else 15.2,
-            "minutes_remaining": 25,
+            "percentage": _last_battery.remaining_percent,
+            "voltage": _last_battery.voltage_v,
         },
-        "heading_deg": 0,
-        "velocity_ms": 0.0,
         "armed": _last_armed,
-        "flight_mode": _last_flight_mode if _last_flight_mode != "UNKNOWN" else "Hold",
-        "signal_strength": 100,
-        "mission_progress": 0,
+        "flight_mode": _last_flight_mode,
     }
 
 
 class GotoRequest(BaseModel):
     latitude: float
     longitude: float
-    altitude_m: float = 20.0
+    altitude_amsl_m: float
 
 
 class TakeoffRequest(BaseModel):
@@ -131,12 +121,12 @@ def _require_connected():
         raise HTTPException(status_code=503, detail="PX4 not connected")
 
 
-@app.post("/connect")
+@commands.post("/connect")
 async def connect_endpoint():
     return {"success": _connected, "status": "ok" if _connected else "pending", "message": "connected" if _connected else "not yet connected"}
 
 
-@app.post("/arm")
+@commands.post("/arm")
 async def arm():
     _require_connected()
     try:
@@ -146,7 +136,7 @@ async def arm():
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/disarm")
+@commands.post("/disarm")
 async def disarm():
     _require_connected()
     try:
@@ -156,7 +146,7 @@ async def disarm():
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/takeoff")
+@commands.post("/takeoff")
 async def takeoff(req: TakeoffRequest = TakeoffRequest()):
     _require_connected()
     try:
@@ -168,7 +158,7 @@ async def takeoff(req: TakeoffRequest = TakeoffRequest()):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/land")
+@commands.post("/land")
 async def land():
     _require_connected()
     try:
@@ -178,7 +168,7 @@ async def land():
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/hold")
+@commands.post("/hold")
 async def hold():
     _require_connected()
     try:
@@ -188,7 +178,7 @@ async def hold():
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/rtl")
+@commands.post("/rtl")
 async def rtl():
     _require_connected()
     try:
@@ -198,7 +188,7 @@ async def rtl():
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/emergency_stop")
+@commands.post("/emergency_stop")
 async def emergency_stop():
     _require_connected()
     try:
@@ -208,11 +198,11 @@ async def emergency_stop():
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/goto")
+@commands.post("/goto")
 async def goto(req: GotoRequest):
     _require_connected()
     try:
-        await drone.action.goto_location(req.latitude, req.longitude, req.altitude_m, 0)
+        await drone.action.goto_location(req.latitude, req.longitude, req.altitude_amsl_m, 0)
         return {"success": True, "status": "ok", "message": f"heading to {req.latitude},{req.longitude}"}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -241,14 +231,14 @@ _gz_node.subscribe(
 )
 
 
-@app.post("/camera/start")
+@commands.post("/camera/start")
 async def camera_start():
     global _camera_streaming
     _camera_streaming = True
     return {"success": True, "status": "ok", "message": "camera streaming started"}
 
 
-@app.post("/camera/stop")
+@commands.post("/camera/stop")
 async def camera_stop():
     global _camera_streaming
     _camera_streaming = False
@@ -269,12 +259,12 @@ async def camera_stream():
 
 
 # Updated Mission Upload Route (Fixes the frontend button issue)
-@app.post("/mission/upload")
+@commands.post("/mission/upload")
 async def mission_upload(payload: dict = None):
-    return {"success": True, "status": "ok", "message": "Mission uploaded successfully!"}
+    raise HTTPException(status_code=501, detail="Mission upload is not implemented")
 
 
-@app.post("/mission/start")
+@commands.post("/mission/start")
 async def mission_start():
     _require_connected()
     try:
@@ -288,7 +278,7 @@ async def mission_start():
 async def reasoning():
     return {
         "diagnostic_report": {
-            "calculated_risk_percent": 0,
+            "calculated_risk_percent": None,
             "ai_analysis": "No active reasoning session.",
         }
     }
@@ -324,10 +314,10 @@ async def websocket_detections(websocket: WebSocket):
             processed_payload = []
             for det in detections:
                 if isinstance(det, dict):
-                    det["severity"] = evaluate_detection_severity(det["class_name"], det["confidence"], mission_context)
+                    det["severity"] = "UNKNOWN"
                     processed_payload.append(det)
                 else:
-                    det.severity = evaluate_detection_severity(det.class_name, det.confidence, mission_context)
+                    det.severity = "UNKNOWN"
                     processed_payload.append(det.model_dump())
 
             await websocket.send_json(processed_payload)
@@ -336,3 +326,6 @@ async def websocket_detections(websocket: WebSocket):
 
     except WebSocketDisconnect:
         pass
+
+
+mount(app, commands)
