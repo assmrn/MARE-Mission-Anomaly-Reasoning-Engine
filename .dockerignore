@@ -1,0 +1,12 @@
+*
+!Dockerfile
+!pyproject.toml
+!README.md
+!LICENSE
+!mare/
+!mare/**/*.py
+!samples/
+!samples/*.csv
+!samples/generate.py
+**/__pycache__/
+**/*.pyc
