@@ -1,0 +1,74 @@
+name: MARE monitor
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install '.[test]'
+      - run: python -m unittest discover -s tests -v
+      - run: |
+          python samples/generate.py
+          git diff --exit-code -- samples/
+          mare doctor --url samples/nominal.csv
+          mare calibrate --url samples/nominal.csv
+          mare connect --url samples/faulted.csv --dashboard .mare/status.html > .mare/events.jsonl
+          grep -q '"propulsion": "ALERT"' .mare/events.jsonl
+
+  container:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          docker build -t mare:ci .
+          docker run --rm mare:ci
+          docker run --rm mare:ci connect --url /opt/mare/samples/faulted.csv --limit 2
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: container
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify release tag and build assets
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          test "$GITHUB_REF_NAME" = "v$version"
+          python -m pip wheel --no-deps . -w release
+          zip -q release/mare-replay.zip samples/*.csv samples/generate.py samples/README.md
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+      - name: Publish tagged image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t "$IMAGE" .
+          docker push "$IMAGE"
+      - name: Attach wheel and replay data to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes
+          fi
