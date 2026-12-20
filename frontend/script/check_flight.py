@@ -38,6 +38,15 @@ def verify(entries):
             stage = 0
         if stage >= len(expected):
             continue
+        # PX4 can enter Hold automatically after climbing. A confirmed
+        # upload now carries its observed mode and phase from the bridge.
+        if (
+            stage == 2
+            and action == "upload"
+            and entry.get("upload_mode") == "Hold"
+            and entry.get("upload_phase") in ("FLIGHT", "HOVER")
+        ):
+            stage += 1
         if stage == 5:
             if action not in ("emergency-land", "emergency-rtl"):
                 continue

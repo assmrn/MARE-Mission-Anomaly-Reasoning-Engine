@@ -46,11 +46,21 @@ export type Vehicle = {
     unknown_reasons: Record<string, string>;
   };
 };
+export function canUploadMission(v: Vehicle) {
+  return (
+    v.armed &&
+    v.flight_mode === "Hold" &&
+    ["FLIGHT", "HOVER"].includes(v.telemetry.phase) &&
+    !!v.position
+  );
+}
+
 type State = "demo" | "pairing" | "waiting" | "lost" | "error" | "connected";
 export type Point = { kind: string; lat: number; lng: number; alt: number };
 type Control = {
   enabled: boolean;
   unlocked: boolean;
+  gcs_tx?: { count: number; age_ms: number | null; max_gap_ms: number | null };
   active: string | null;
   params: Record<string, number>;
   warnings: string[];
@@ -236,6 +246,7 @@ export function pair(key: string) {
       const link = readLink(await res.json());
       if (cancelled) return;
       clearTimeout(expiry);
+      expiry = undefined;
       const v = link.vehicle;
       if (v) {
         const remain = 3000 - v.heartbeat_age_ms - (performance.now() - began);
@@ -243,6 +254,7 @@ export function pair(key: string) {
           throw Error("Heartbeat expired. Waiting for fresh telemetry.");
         expiry = setTimeout(() => {
           if (!cancelled) {
+            expiry = undefined;
             clearOperator();
             usePx4.setState({ state: "lost", vehicle: null, history: [] });
           }
@@ -269,13 +281,30 @@ export function pair(key: string) {
       }));
     } catch (e) {
       if (cancelled) return;
-      clearTimeout(expiry);
-      retry = 1800;
-      drop(
-        e instanceof Error && !(e instanceof TypeError) && !abort.signal.aborted
-          ? e.message
-          : "Cannot reach the bridge. Check the WSL terminal or open the local console directly.",
-      );
+      // One failed HTTP poll is not proof of PX4 loss. Preserve the original
+      // freshness deadline, blank all live readings and retry promptly.
+      if (
+        expiry !== undefined &&
+        (abort.signal.aborted || e instanceof TypeError)
+      ) {
+        usePx4.setState({
+          state: "error",
+          vehicle: null,
+          history: [],
+          reason: "Telemetry interrupted. Retrying the local bridge…",
+        });
+        retry = 200;
+      } else {
+        clearTimeout(expiry);
+        retry = 1800;
+        drop(
+          e instanceof Error &&
+            !(e instanceof TypeError) &&
+            !abort.signal.aborted
+            ? e.message
+            : "Cannot reach the bridge. Check the WSL terminal or open the local console directly.",
+        );
+      }
     } finally {
       clearTimeout(timeout);
     }
@@ -350,8 +379,16 @@ export async function unlock(secret: string) {
   usePx4.setState({ operator: true });
   const current = lease;
   pulse = setInterval(() => {
-    void command("pulse").catch(() => {
-      if (current === lease) clearOperator();
+    // Retry only a transport hiccup on the next normal pulse. The bridge
+    // enforces expiry. A rejection or a stale PX4 sample locks immediately.
+    void command("pulse").catch((err: unknown) => {
+      if (current !== lease) return;
+      if (
+        err instanceof TypeError ||
+        (err instanceof DOMException && err.name === "TimeoutError")
+      )
+        return;
+      clearOperator();
     });
   }, 2000);
 }

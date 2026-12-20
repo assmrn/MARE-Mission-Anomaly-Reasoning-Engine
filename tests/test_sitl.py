@@ -115,8 +115,9 @@ class Flight(TestCase):
             self.assertEqual(status, 409)
             self.assertEqual(body["ack"], "MAV_RESULT_" + name)
             self.assertIn(text.decode(), body["detail"])
-            # Force a heartbeat during snapshot, independent of machine speed.
+            # Force a heartbeat before snapshot, independent of machine speed.
             self.r.hb_sent = clock() - 1.1
+            self.r.heartbeat()
             self.assertIn(
                 text.decode(),
                 [e["text"] for e in self.r.snapshot()["control"]["events"]],
@@ -182,6 +183,8 @@ class Flight(TestCase):
 
             def respond(m):
                 if m.get_type() == "MISSION_COUNT":
+                    self.feed(self.p.mission_request_int_encode(GCS, COMPONENT, 0))
+                if m.get_type() == "MISSION_ITEM_INT":
                     entered.set()
                 if m.get_type() == "COMMAND_LONG":
                     self.feed(self.ack(m), self.hb(True, mode))
@@ -258,6 +261,159 @@ class Flight(TestCase):
             )
         self.assertIsNone(self.r.uploaded)
 
+    def test_no_mission_packet_until_airborne_hold(self):
+        self.unlock()
+        for mode, landed in ((2, 2), (2, 3), (3, 1), (3, 0), (4, 2)):
+            self.feed(self.hb(True, mode), self.ext(landed), self.pos())
+            status, body = self.call("upload", dict(points=POINTS))
+            self.assertEqual(status, 409)
+            self.assertIn("Hold", body["detail"])
+            self.assertFalse(
+                [m for m in self.sent if m.get_type().startswith("MISSION_")]
+            )
+        position = self.p.heartbeat_encode(2, 12, 129, 3 << 16, 4)
+        self.feed(position, self.ext(2), self.pos())
+        self.assertEqual(self.call("upload", dict(points=POINTS))[0], 409)
+        self.assertFalse([m for m in self.sent if m.get_type().startswith("MISSION_")])
+
+    def test_interrupt_before_first_request_never_sends_ack(self):
+        self.unlock()
+        self.feed(self.hb(True), self.ext(2), self.pos())
+        waiting = Event()
+
+        def respond(m):
+            if m.get_type() == "MISSION_COUNT":
+                waiting.set()
+            elif m.get_type() == "COMMAND_LONG":
+                self.feed(self.ack(m), self.hb(True))
+
+        self.reply = respond
+        out = []
+        worker = Thread(
+            target=lambda: out.append(self.call("upload", dict(points=POINTS)))
+        )
+        worker.start()
+        self.assertTrue(waiting.wait(1))
+        self.assertEqual(self.call("emergency-hold")[0], 200)
+        worker.join(2)
+        self.assertEqual(out[0][0], 409)
+        self.assertEqual(
+            [m.get_type() for m in self.sent if m.get_type().startswith("MISSION_")],
+            ["MISSION_COUNT"],
+        )
+
+    def test_sender_stops_independently_on_stale_heartbeat_or_expired_lease(self):
+        self.unlock()
+        t = self.r.hb_sent
+        self.r.heartbeat(t + 3.1)
+        self.assertEqual(len(self.sent), 1)
+        self.feed(self.hb(), at=t + 1)
+        self.r.until = t + 1.1
+        self.r.heartbeat(t + 1.2)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_px4_partner_and_transfer_state(self):
+        self.unlock()
+        self.feed(self.hb(True), self.ext(2), self.pos())
+        stored = []
+        state = "IDLE"
+        trace = []
+
+        def respond(m):
+            nonlocal state
+            name = m.get_type()
+            self.assertEqual(
+                (m.get_srcSystem(), m.get_srcComponent()), (GCS, COMPONENT)
+            )
+            self.assertEqual((m.target_system, m.target_component), (1, 1))
+            if name == "COMMAND_LONG":
+                self.assertEqual(state, "IDLE")
+                self.feed(self.ack(m), self.hb(True, 4))
+                return
+            self.assertEqual(m.mission_type, mav.MAV_MISSION_TYPE_MISSION)
+            trace.append(name)
+            if name == "MISSION_COUNT":
+                self.assertEqual(state, "IDLE")
+                state = "GETLIST"
+                # Stale success, wrong target component (including broadcast),
+                # unsupported plan type and a request from a foreign component.
+                self.feed(
+                    self.p.mission_ack_encode(GCS, COMPONENT, 0),
+                    self.p.mission_request_int_encode(GCS, 0, 0),
+                    self.p.mission_request_int_encode(GCS, COMPONENT + 1, 0),
+                    self.p.mission_request_int_encode(GCS + 1, COMPONENT, 0),
+                    self.p.mission_request_int_encode(GCS, COMPONENT, 0, 1),
+                    self.p.mission_request_int_encode(GCS, COMPONENT, 2),
+                )
+                for sid, comp in [(1, 42), (2, 1)]:
+                    foreign = mav.MAVLink(None, srcSystem=sid, srcComponent=comp)
+                    self.r.rx.ingest(
+                        foreign.mission_request_int_encode(GCS, COMPONENT, 0).pack(
+                            foreign
+                        ),
+                        PEER,
+                    )
+                self.assertFalse(self.r.replies)
+                self.feed(self.p.mission_request_int_encode(GCS, COMPONENT, 0))
+            elif name == "MISSION_ITEM_INT":
+                self.assertEqual(state, "GETLIST")
+                self.assertEqual(m.seq, len(stored))
+                stored.append(m)
+                if m.seq < 2:
+                    self.feed(
+                        self.p.mission_request_int_encode(GCS, COMPONENT, m.seq + 1)
+                    )
+                else:
+                    state = "IDLE"
+                    self.feed(
+                        self.p.mission_ack_encode(GCS, 0, 1),
+                        self.p.mission_ack_encode(GCS, COMPONENT, 1, 1),
+                        self.p.mission_ack_encode(GCS, COMPONENT, 0),
+                    )
+            elif name == "MISSION_REQUEST_LIST":
+                self.assertEqual(state, "IDLE")
+                state = "SENDLIST"
+                self.feed(
+                    self.p.mission_ack_encode(GCS, COMPONENT, 0),
+                    self.p.mission_count_encode(GCS, 0, 77),
+                    self.p.mission_count_encode(GCS, COMPONENT, 3),
+                )
+            elif name == "MISSION_REQUEST_INT":
+                self.assertEqual(state, "SENDLIST")
+                i = stored[m.seq]
+                i.target_system, i.target_component = GCS, COMPONENT
+                if m.seq:
+                    self.feed(stored[m.seq - 1])
+                self.feed(i)
+            else:
+                self.assertEqual(name, "MISSION_ACK")
+                self.assertEqual(state, "SENDLIST")
+                self.assertEqual(m.type, mav.MAV_MISSION_ACCEPTED)
+                state = "IDLE"
+
+        self.reply = respond
+        for op in ["upload", "start"]:
+            self.assertEqual(self.call(op, dict(points=POINTS))[0], 200)
+        self.assertEqual(
+            trace,
+            ["MISSION_COUNT"]
+            + ["MISSION_ITEM_INT"] * 3
+            + ["MISSION_REQUEST_LIST"]
+            + ["MISSION_REQUEST_INT"] * 3
+            + ["MISSION_ACK"],
+        )
+        self.assertEqual(state, "IDLE")
+
+    def test_rejection_does_not_generate_a_second_ack(self):
+        self.unlock()
+        self.feed(self.hb(True), self.ext(2), self.pos())
+        self.reply = lambda m: self.feed(self.p.mission_ack_encode(GCS, COMPONENT, 1))
+        self.assertEqual(self.call("upload", dict(points=POINTS))[0], 409)
+        self.assertEqual(
+            [m.get_type() for m in self.sent if m.get_type().startswith("MISSION_")],
+            ["MISSION_COUNT"],
+        )
+
     def prepare_start(self):
         self.unlock()
         self.feed(self.hb(True), self.ext(2), self.pos())
@@ -294,8 +450,8 @@ class Flight(TestCase):
         self.unlock()
         with self.r.cv:
             t = self.r.hb_sent
-            self.r.tick(t + 0.95)
-            self.r.tick(t + 1.01)
+            self.r.heartbeat(t + 0.95)
+            self.r.heartbeat(t + 1.01)
             self.assertEqual(len(self.sent), 2)
             self.feed(self.hb(True, 4), at=t + 2)
             self.r.params["NAV_DLL_ACT"] = 0

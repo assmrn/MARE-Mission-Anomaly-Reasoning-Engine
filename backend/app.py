@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 
@@ -38,12 +39,13 @@ async def lifespan(app):
     runtime = Runtime(
         int(os.getenv("MARE_UDP_PORT", "14540")), os.getenv("MARE_STATE"), token
     )
+    # The ASGI and standalone servers use the same dedicated UDP and GCS workers.
     runtime.start()
     app.state.runtime = runtime
     try:
         yield
     finally:
-        runtime.close()
+        await asyncio.to_thread(runtime.close)
 
 
 app = FastAPI(lifespan=lifespan)

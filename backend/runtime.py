@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,6 +37,7 @@ class Runtime(Router):
         self.profile = None
         self.loaded = None
         self.workers = []
+        self.archive_worker = None
         self.observations = Observations()
         self.rx.on_extra = lambda seq, stamp: self.observations.track(seq, stamp)
         self.archive = Archive(self.state, self.log)
@@ -153,10 +155,38 @@ class Runtime(Router):
         except OSError:
             self.sock.close()
             raise
-        for task in [self.receive, self.discover]:
-            thread = threading.Thread(target=task, daemon=True)
+        self.audit_worker = ThreadPoolExecutor(1, thread_name_prefix="mare-audit")
+        self.archive_worker = ThreadPoolExecutor(1, thread_name_prefix="mare-archive")
+        self.archive.defer = self.defer_archive
+        for task in [self.receive, self.send_heartbeats, self.discover]:
+            thread = threading.Thread(
+                target=task, daemon=True, name="mare-" + task.__name__
+            )
             self.workers.append(thread)
             thread.start()
+
+    def defer_archive(self, records):
+        def save():
+            try:
+                self.archive.persist(records)
+            except (OSError, ValueError):
+                with self.cv:
+                    self.log("Failed to persist flight archive. Check storage.", 3)
+
+        self.archive_worker.submit(save)
+
+    def send_heartbeats(self):
+        # Do not wait on the telemetry condition, HTTP pools or disk. The
+        # sender independently enforces lease and inbound-heartbeat expiry.
+        while not self.stop.is_set():
+            self.wake_heartbeat.clear()
+            try:
+                delay = self.heartbeat()
+            except (OSError, Refusal):
+                if self.stop.is_set():
+                    return
+                delay = 0.1
+            self.wake_heartbeat.wait(delay)
 
     def close(self):
         with self.cv:
@@ -169,6 +199,9 @@ class Runtime(Router):
             self.sock.close()
         for thread in self.workers:
             thread.join(2)
+        for worker in (self.archive_worker, self.audit_worker):
+            if worker:
+                worker.shutdown(wait=True)
         self.camera.close()
 
     def receive(self):

@@ -9,7 +9,7 @@ from collections import deque
 from datetime import UTC, datetime
 from time import monotonic as clock
 
-from .px4 import Receiver, flight_mode, mav
+from .px4 import HEARTBEAT_TTL, Receiver, flight_mode, mav
 
 
 def mount(app, router):
@@ -29,6 +29,8 @@ def mount(app, router):
 
 
 GCS, COMPONENT = 245, 190
+AUTOPILOT = mav.MAV_COMP_ID_AUTOPILOT1
+MISSION = mav.MAV_MISSION_TYPE_MISSION
 LEASE = 8
 EMERGENCY = {"emergency-hold", "emergency-land", "emergency-rtl", "kill"}
 MODES = {
@@ -109,6 +111,18 @@ def plan(points, pos):
     return points
 
 
+class Sender(mav.MAVLink):
+    """Share one MAVLink sequence space across discovery, control and heartbeat."""
+
+    def __init__(self, link):
+        super().__init__(link, srcSystem=GCS, srcComponent=COMPONENT)
+        self.guard = threading.RLock()
+
+    def send(self, mavmsg, force_mavlink1=False):
+        with self.guard:
+            super().send(mavmsg, force_mavlink1=force_mavlink1)
+
+
 class Router:
     """Single reader. Waiters release cv during ACKs. No background flight command queue."""
 
@@ -118,7 +132,10 @@ class Router:
         self.rx.observe = self.observe
         self.state = state
         self.token = token or None
-        self.tx = mav.MAVLink(self, srcSystem=GCS, srcComponent=COMPONENT)
+        self.tx = Sender(self)
+        self.wake_heartbeat = threading.Event()
+        self.audit_worker = None
+        self.unlocking = False
         self.sock = None
         self.events = deque(maxlen=120)
         self.serial = 0
@@ -139,14 +156,19 @@ class Router:
         self.mission_since = None
         self.mission_total = None
         self.hb_sent = -10
+        self.hb_count = self.hb_max_gap = 0
         self.watchdog = None
         self.last_text = deque(maxlen=20)
         self.chunks = {}
-        self.readback = False
+        self.transfer = None
+        self.partner = False
+        self.expected_seq = 0
+        self.transfer_size = 0
 
     def write(self, packet):
-        require(self.rx.peer, "PX4 disconnected", 503)
-        return self.sock.sendto(packet, self.rx.peer)
+        peer = self.rx.peer
+        require(peer, "PX4 disconnected", 503)
+        return self.sock.sendto(packet, peer)
 
     def log(self, text, severity=6, source="MARE"):
         self.serial += 1
@@ -170,11 +192,20 @@ class Router:
             result=result,
             **fields,
         )
-        self.state.mkdir(parents=True, exist_ok=True)
-        with (self.state / "commands.jsonl").open("a", encoding="utf8") as out:
-            out.write(json.dumps(entry, allow_nan=False) + "\n")
-            out.flush()
-            os.fsync(out.fileno())
+        # A slow fsync (notably on /mnt/c) must not block the UDP reader.
+        # Reserve the action before waiting and revalidate it before flight I/O.
+        if self.audit_worker is None:
+            self.append_audit(entry)
+        else:
+            pending = self.audit_worker.submit(self.append_audit, entry)
+
+            def wake(_):
+                with self.cv:
+                    self.cv.notify_all()
+
+            pending.add_done_callback(wake)
+            self.cv.wait_for(pending.done)
+            pending.result()
         details = fields.get("ack") or fields.get("detail") or ""
         self.log(
             f"{session} · {command} · {result} {details}".strip(),
@@ -182,22 +213,40 @@ class Router:
             "Audit",
         )
 
+    def append_audit(self, entry):
+        self.state.mkdir(parents=True, exist_ok=True)
+        with (self.state / "commands.jsonl").open("a", encoding="utf8") as out:
+            out.write(json.dumps(entry, allow_nan=False) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+
+    def end_transfer(self):
+        self.transfer = None
+        self.partner = False
+        self.replies.clear()
+
     def cancel(self):
-        if (self.active == "upload" or self.readback) and self.rx.peer:
+        # PX4 checks the sender of every ACK against its current partner,
+        # even in IDLE. A local refusal or unanswered COUNT owns no transfer.
+        established = self.partner
+        self.end_transfer()
+        if established and self.rx.peer:
             try:
-                self.tx.mission_ack_send(self.rx.sid, 1, 15)
+                self.tx.mission_ack_send(
+                    self.rx.sid, AUTOPILOT, mav.MAV_MISSION_OPERATION_CANCELLED, MISSION
+                )
             except OSError:
                 self.log("Mission cancellation message failed", 3)
-        self.readback = False
         self.generation += 1
         self.active = None
-        self.replies.clear()
         self.cv.notify_all()
 
     def lock(self, reason):
         self.cancel()
-        self.lease = self.challenge = self.uploaded = None
-        self.until = 0
+        with self.tx.guard:
+            self.lease = self.challenge = self.uploaded = None
+            self.until = 0
+        self.wake_heartbeat.set()
         self.watchdog = reason
         self.log(reason, 4)
 
@@ -264,11 +313,39 @@ class Router:
                 if m.command in self.pending:
                     self.pending[m.command].append(m.result)
             elif (
-                (self.active == "upload" or self.readback)
-                and not m.mission_type
+                self.transfer
                 and m.target_system == GCS
+                and m.target_component == COMPONENT
+                and m.mission_type == MISSION
+                and m.get_srcSystem() == self.rx.sid
+                and m.get_srcComponent() == AUTOPILOT
             ):
-                self.replies.append(m)
+                # The receiver has already checked the UDP peer and frame CRC.
+                # Accept only responses to this direction and current step.
+                if name == "MISSION_ACK":
+                    if m.type == mav.MAV_MISSION_ACCEPTED and not (
+                        self.transfer == "upload"
+                        and self.expected_seq == self.transfer_size
+                    ):
+                        return
+                    self.partner = False
+                    self.replies.clear()
+                elif self.transfer == "upload":
+                    if (
+                        name != "MISSION_REQUEST_INT"
+                        or m.seq >= self.transfer_size
+                        or m.seq not in (self.expected_seq, self.expected_seq - 1)
+                    ):
+                        return
+                    self.partner = True
+                elif self.expected_seq < 0:
+                    if name != "MISSION_COUNT":
+                        return
+                    self.partner = bool(m.count)
+                elif name != "MISSION_ITEM_INT" or m.seq != self.expected_seq:
+                    return
+                if not self.replies:
+                    self.replies.append(m)
         self.cv.notify_all()
 
     def tick(self, now):
@@ -287,11 +364,31 @@ class Router:
             self.lock(
                 "Operator timeout. GCS heartbeat stopped. PX4 may still be flying."
             )
-        if self.lease and now - self.hb_sent >= 1:
+
+    def heartbeat(self, now=None):
+        # This path takes only the bounded datagram transmit lock, never cv.
+        with self.tx.guard:
+            now = clock() if now is None else now
+            if not (
+                self.lease
+                and now < self.until
+                and self.rx.peer
+                and self.rx.peer == self.operation
+                and self.rx.last_hb is not None
+                and now - self.rx.last_hb <= HEARTBEAT_TTL
+            ):
+                return 0.2
+            remaining = 1 - (now - self.hb_sent)
+            if remaining > 0:
+                return remaining
             self.tx.heartbeat_send(
                 mav.MAV_TYPE_GCS, mav.MAV_AUTOPILOT_INVALID, 0, 0, mav.MAV_STATE_ACTIVE
             )
+            if self.hb_count:
+                self.hb_max_gap = max(self.hb_max_gap, now - self.hb_sent)
+            self.hb_count += 1
             self.hb_sent = now
+            return 1.0
 
     def status(self, now):
         warnings = []
@@ -328,7 +425,20 @@ class Router:
                 warnings.append(
                     "Offboard controller heartbeat unobserved or stale. Verify control link."
                 )
+        with self.tx.guard:
+            gcs = dict(
+                count=self.hb_count,
+                age_ms=max(0, round(1000 * (now - self.hb_sent)))
+                if self.hb_count
+                else None,
+                max_gap_ms=round(1000 * self.hb_max_gap) if self.hb_count > 1 else None,
+            )
+        if self.lease and (gcs["age_ms"] or 0) > 1500:
+            warnings.append(
+                "GCS heartbeat transmission delayed. Check PX4 independently."
+            )
         return dict(
+            gcs_tx=gcs,
             enabled=bool(self.token),
             unlocked=bool(self.lease),
             warnings=warnings,
@@ -421,20 +531,37 @@ class Router:
                 )
             self.cv.wait(0.15)
 
+    @staticmethod
+    def require_upload_hold(v):
+        require(
+            v
+            and v["armed"]
+            and v["flight_mode"] == "Hold"
+            and v["telemetry"]["phase"] in ("FLIGHT", "HOVER")
+            and v["position"],
+            "Use airborne Hold with a fresh position before mission upload",
+            409,
+        )
+
     def upload(self, gen, points):
-        self.replies.clear()
+        self.check(gen)
+        self.end_transfer()
+        self.transfer = "upload"
+        self.expected_seq = 0
+        self.transfer_size = len(points)
         sid = self.rx.sid
         self.uploaded = None
-        sent = set()
 
         def count():
-            self.tx.mission_count_send(sid, 1, len(points))
+            self.require_upload_hold(self.rx.snapshot()["vehicle"])
+            self.tx.mission_count_send(sid, AUTOPILOT, len(points), MISSION)
 
         def item(seq):
+            self.require_upload_hold(self.rx.snapshot()["vehicle"])
             p = points[seq]
             self.tx.mission_item_int_send(
                 sid,
-                1,
+                AUTOPILOT,
                 seq,
                 mav.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
                 mav.MAV_CMD_NAV_WAYPOINT,
@@ -447,10 +574,10 @@ class Router:
                 round(p["lat"] * 1e7),
                 round(p["lng"] * 1e7),
                 p["alt"],
+                MISSION,
             )
 
         deadline = clock() + 25
-        last = None
         retries = 0
         count()
         while clock() < deadline:
@@ -462,7 +589,10 @@ class Router:
                 retries += 1
                 if retries > 3:
                     break
-                count() if last is None else item(last)
+                # Only the initial COUNT may be retried proactively. PX4
+                # re-requests missed items. Never push an unsolicited item.
+                if not self.partner:
+                    count()
                 continue
             self.check(gen)
             if not self.replies:
@@ -470,40 +600,31 @@ class Router:
             m = self.replies.popleft()
             if m.get_type() == "MISSION_ACK":
                 result = label("MAV_MISSION_RESULT", m.type)
-                if m.type or len(sent) != len(points):
+                self.end_transfer()
+                if m.type or self.expected_seq != len(points):
                     raise Refusal(
                         "MISSION_ACK " + result + " or incomplete transfer", 409, result
                     )
                 self.uploaded = points
-                return dict(ack=result, confirmed=len(sent))
-            require(
-                m.get_type() == "MISSION_REQUEST_INT",
-                "PX4 did not request MISSION_ITEM_INT",
-                409,
-            )
-            require(
-                m.seq <= len(sent) and m.seq < len(points),
-                "Invalid mission request sequence",
-                409,
-            )
-            last = m.seq
+                return dict(ack=result, confirmed=len(points))
             retries = 0
-            sent.add(last)
-            item(last)
+            self.expected_seq = max(self.expected_seq, m.seq + 1)
+            item(m.seq)
         raise Refusal("Mission handshake timeout. Verify PX4 plan.", 504, "TIMEOUT")
 
     def verify_plan(self, gen, points):
         """Don't start a same-length replacement plan from a different GCS."""
-        self.replies.clear()
-        self.readback = True
+        self.end_transfer()
+        self.transfer = "readback"
         sid = self.rx.sid
         end = clock() + 12
         for seq in range(-1, len(points)):
             self.check(gen)
+            self.expected_seq = seq
             if seq < 0:
-                self.tx.mission_request_list_send(sid, 1)
+                self.tx.mission_request_list_send(sid, AUTOPILOT, MISSION)
             else:
-                self.tx.mission_request_int_send(sid, 1, seq)
+                self.tx.mission_request_int_send(sid, AUTOPILOT, seq, MISSION)
             self.cv.wait_for(
                 lambda: self.replies or gen != self.generation,
                 min(2, max(0, end - clock())),
@@ -513,6 +634,11 @@ class Router:
                 self.replies, "Mission readback timed out. Re-upload to verify.", 504
             )
             m = self.replies.popleft()
+            if m.get_type() == "MISSION_ACK":
+                self.uploaded = None
+                self.end_transfer()
+                result = label("MAV_MISSION_RESULT", m.type)
+                raise Refusal("Mission readback refused: " + result, 409, result)
             if seq < 0:
                 require(
                     m.get_type() == "MISSION_COUNT" and m.count == len(points),
@@ -537,8 +663,8 @@ class Router:
                     f"Mission item {seq} changed. Re-upload before starting.",
                     409,
                 )
-        self.tx.mission_ack_send(sid, 1, 0)
-        self.readback = False
+        self.end_transfer()
+        self.tx.mission_ack_send(sid, AUTOPILOT, mav.MAV_MISSION_ACCEPTED, MISSION)
 
     def ready_to_start(self, gen, points):
         self.check(gen)
@@ -546,7 +672,7 @@ class Router:
         require(
             fresh
             and fresh["armed"]
-            and fresh["flight_mode"] in ("Hold", "Position")
+            and fresh["flight_mode"] == "Hold"
             and fresh["telemetry"]["phase"] in ("FLIGHT", "HOVER"),
             "Flight state changed. Check PX4 before starting.",
             409,
@@ -562,6 +688,7 @@ class Router:
         cmd = mav.MAV_CMD_DO_SET_MODE
         args = [mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4, 4]
         self.audit("start", {"mode_args": args}, self.session, "SENDING", mav_cmd=cmd)
+        self.ready_to_start(gen, points)
         started, ack = self.send_cmd(gen, cmd, args)
         return dict(**self.confirm(gen, started, ack, "Mission"), mav_cmd=cmd)
 
@@ -573,14 +700,9 @@ class Router:
         if action == "start":
             return self.start_mission(gen, p["points"])
         if action == "upload":
-            require(
-                armed
-                and phase in ("FLIGHT", "HOVER")
-                and v["flight_mode"] in ("Hold", "Position"),
-                "Use airborne Hold before mission upload",
-                409,
-            )
-            return self.upload(gen, plan(p.get("points"), pos))
+            self.require_upload_hold(v)
+            result = self.upload(gen, plan(p.get("points"), pos))
+            return dict(**result, upload_mode=v["flight_mode"], upload_phase=phase)
         if action in ("arm", "disarm", "kill"):
             if action != "kill":
                 require(
@@ -642,14 +764,34 @@ class Router:
                         "Need fresh PX4 and no current operator",
                         409,
                     )
+                    require(not self.unlocking, "Unlock in progress", 409)
+                    self.unlocking = True
+                    epoch = self.epoch
                     session = secrets.token_hex(6)
-                    self.audit(action, {}, session, "UNLOCK")
-                    self.session = session
-                    self.lease = secrets.token_urlsafe(32)
-                    self.until = now + LEASE
-                    self.watchdog = None
-                    self.hb_sent = -10
+                    try:
+                        self.audit(action, {}, session, "UNLOCK")
+                    finally:
+                        self.unlocking = False
+                    now = clock()
                     self.tick(now)
+                    require(
+                        self.rx.peer and self.epoch == epoch and not self.lease,
+                        "Link changed during unlock",
+                        409,
+                    )
+                    self.session = session
+                    with self.tx.guard:
+                        self.lease = secrets.token_urlsafe(32)
+                        self.until = now + LEASE
+                        self.watchdog = None
+                        self.hb_sent = -10
+                        self.hb_count = self.hb_max_gap = 0
+                        try:
+                            self.heartbeat()
+                        except (OSError, Refusal):
+                            self.lease = None
+                            raise
+                    self.wake_heartbeat.set()
                     self.log("Local SITL control unlocked")
                     return 200, dict(lease=self.lease)
                 require(
@@ -666,6 +808,11 @@ class Router:
                             p == {"accept_crash": True} and p["accept_crash"] is True
                         )
                         self.audit(action, {}, session, "WARNING_ACCEPTED")
+                        require(
+                            self.lease == lease and clock() < self.until,
+                            "Operator expired",
+                            403,
+                        )
                         self.challenge = (secrets.token_urlsafe(24), now + 15)
                         return 200, dict(challenge=self.challenge[0])
                     require(not p)
@@ -719,16 +866,34 @@ class Router:
                 )
                 v = self.rx.snapshot()["vehicle"]
                 require(v and self.lease, "PX4 heartbeat stale", 503)
+                if action == "upload":
+                    try:
+                        self.require_upload_hold(v)
+                    except Refusal as refusal:
+                        self.audit(
+                            action,
+                            params,
+                            session,
+                            "REJECTED_LOCAL",
+                            detail=str(refusal),
+                        )
+                        raise
                 self.challenge = None
-                self.audit(action, params, session, "REQUESTED")
-                audited = True
                 if self.active:
                     self.cancel()
                 self.generation += 1
                 gen = self.generation
                 self.active = action
                 self.until = clock() + LEASE
-                result = self.execute(gen, action, p, v)
+                self.audit(action, params, session, "REQUESTED")
+                audited = True
+                self.tick(clock())
+                self.check(gen)
+                v = self.rx.snapshot()["vehicle"]
+                require(v, "PX4 heartbeat stale", 503)
+                if action == "kill":
+                    require(clock() < challenge[1], "Confirmation expired", 403)
+                result = self.execute(gen, action, params, v)
                 self.audit(action, params, session, "CONFIRMED", **result)
                 self.log(f"{action}: {result['ack']} · confirmed {result['confirmed']}")
                 return 200, result
@@ -739,7 +904,7 @@ class Router:
                     else Refusal("I/O or audit error. Verify PX4 state.", 503)
                 )
                 if audited:
-                    if gen == self.generation and (action == "upload" or self.readback):
+                    if gen == self.generation and self.transfer:
                         self.uploaded = None
                         self.cancel()
                     self.log(f"{action}: {err}", 3)

@@ -111,3 +111,44 @@ test("Public and demo clients cannot submit controls", async (t) => {
   await assert.rejects(command("arm"), /Unlock/);
   assert.equal(network.mock.callCount(), 0);
 });
+test("Planner requires an armed airborne Hold with a position", async () => {
+  const { canUploadMission } = await import("../src/services/px4.ts");
+  const v = {
+    ...sample.vehicle,
+    armed: true,
+    flight_mode: "Hold",
+    telemetry: { ...sample.vehicle.telemetry, phase: "FLIGHT" },
+  };
+  assert.equal(canUploadMission(v), true);
+  for (const change of [
+    { flight_mode: "Takeoff" },
+    { flight_mode: "Position" },
+    { armed: false },
+    { position: null },
+    { telemetry: { phase: "TAKEOFF" } },
+    { telemetry: { phase: "GROUND" } },
+  ])
+    assert.equal(canUploadMission({ ...v, ...change }), false);
+});
+test("Brief poll loss blanks readings and cannot move the heartbeat expiry", async (t) => {
+  let count = 0;
+  const nearExpiry = {
+    ...sample,
+    vehicle: { ...sample.vehicle, heartbeat_age_ms: 1830 },
+  };
+  t.mock.method(globalThis, "fetch", async () => {
+    if (count++ === 0) return Response.json(nearExpiry);
+    if (count === 2) throw new TypeError("transport temporarily unavailable");
+    return new Promise(() => {});
+  });
+  try {
+    pair("test");
+    await sleep(675);
+    assert.equal(usePx4.getState().vehicle, null);
+    assert.equal(usePx4.getState().state, "error");
+    await sleep(640);
+    assert.equal(usePx4.getState().state, "lost");
+  } finally {
+    disconnect();
+  }
+});

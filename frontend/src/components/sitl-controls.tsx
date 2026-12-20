@@ -16,6 +16,7 @@ import {
   unlock,
   lock,
   calibrate,
+  canUploadMission,
   local,
 } from "@/services/px4";
 import { useMissionStore } from "@/store/missionStore";
@@ -254,6 +255,15 @@ export function OverrideBar() {
                   ? "Waiting for " + control.active
                   : "Control unlocked"}
               </span>
+              {control.gcs_tx && (
+                <span
+                  className="text-muted-foreground tabular-nums"
+                  title="Local heartbeat send timing since unlock. Check GCS reception in PX4."
+                >
+                  GCS TX · {control.gcs_tx.age_ms ?? "—"} ms ago · max gap{" "}
+                  {control.gcs_tx.max_gap_ms ?? "—"} ms
+                </span>
+              )}
               <Button
                 size="sm"
                 className="ml-auto"
@@ -289,6 +299,7 @@ export function FlightPanel({ planner }: { planner: boolean }) {
   );
   const ready =
     points[0]?.kind === "origin" && points.at(-1)?.kind === "destination";
+  const holdReady = canUploadMission(vehicle);
   const uploaded =
     ready &&
     control.uploaded?.length === points.length &&
@@ -352,14 +363,14 @@ export function FlightPanel({ planner }: { planner: boolean }) {
           <Button
             size="sm"
             variant="outline"
-            disabled={busy || !ready || ground || !vehicle.armed}
+            disabled={busy || !ready || !holdReady}
             onClick={() => void fly("upload", { points })}
           >
             Upload Mission to PX4
           </Button>
           <Button
             size="sm"
-            disabled={busy || !uploaded}
+            disabled={busy || !uploaded || !holdReady}
             onClick={() => void fly("start", { points })}
           >
             Start Mission
@@ -381,9 +392,11 @@ export function FlightPanel({ planner }: { planner: boolean }) {
             Abort to Hold
           </Button>
           <span className="text-muted-foreground">
-            {uploaded
-              ? "Upload acknowledged"
-              : "Upload from airborne Hold · 500 m limit"}{" "}
+            {!holdReady
+              ? `Wait for airborne Hold and a fresh position · now ${vehicle.flight_mode ?? "unknown"} / ${vehicle.telemetry.phase}`
+              : uploaded
+                ? "Upload acknowledged"
+                : "Upload from airborne Hold · 500 m limit"}{" "}
             · Abort keeps the PX4 plan
           </span>
         </div>
