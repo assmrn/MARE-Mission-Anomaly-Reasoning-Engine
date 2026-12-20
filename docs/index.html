@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="MARE — Mission Anomaly Reasoning Engine. Mission Ops Console with interactive route planning and read-only PX4 SITL telemetry." />
+    <title>MARE — Mission Ops Console</title>
+    <meta name="application-name" content="MARE" />
+    <meta name="apple-mobile-web-app-title" content="MARE" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="MARE" />
+    <meta property="og:title" content="MARE — Mission Anomaly Reasoning Engine" />
+    <meta property="og:description" content="Plan missions, follow PX4 SITL telemetry and inspect anomaly reports in the MARE Mission Ops Console." />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="MARE — Mission Ops Console" />
+    <meta name="twitter:description" content="Interactive mission planning and read-only PX4 SITL monitoring." />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%234a75cb'/%3E%3Cg fill='none' stroke='%23111929' stroke-width='1.75'%3E%3Ccircle cx='16' cy='16' r='9'/%3E%3Ccircle cx='16' cy='16' r='5'/%3E%3Ccircle cx='16' cy='16' r='1.5' fill='%23111929'/%3E%3C/g%3E%3C/svg%3E" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      // Apply theme before paint to avoid flash-of-wrong-theme.
+      (function () {
+        try {
+          var stored = localStorage.getItem("mare-theme") || "dark";
+          var isDark =
+            stored === "dark" ||
+            (stored === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.classList.toggle("dark", isDark);
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="./index-DFA1xNat.js"></script>
+    <link rel="stylesheet" crossorigin href="./index-WVDhyJaz.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
