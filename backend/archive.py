@@ -21,6 +21,7 @@ class Archive:
     def __init__(self, state, log):
         self.file = state / "archive.json"
         self.log = log
+        self.defer = None
         self.active = None
         self.armed = False
         self.previous = None
@@ -102,12 +103,19 @@ class Archive:
         if not self.writable:
             self.log("Flight kept in memory only. Check archive.json.", 3)
             return
+        # Completed records are immutable. The live runtime serializes
+        # snapshots on a single writer, outside its MAVLink condition.
+        records = tuple(self.records)
+        if self.defer:
+            self.defer(records)
+            return
         try:
-            self.file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.file.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps(self.records, indent=2, allow_nan=False), encoding="utf8"
-            )
-            os.replace(tmp, self.file)
-        except OSError:
+            self.persist(records)
+        except (OSError, ValueError):
             self.log("Failed to persist flight archive. Check storage.", 3)
+
+    def persist(self, records):
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(records, indent=2, allow_nan=False), encoding="utf8")
+        os.replace(tmp, self.file)

@@ -1,4 +1,4 @@
-"""Local-only contract tests. Run after building dist/ and the zip."""
+"""Local-only contract tests. Prefer a local build, otherwise exercise the committed Pages ZIP."""
 
 import http.client
 import json
@@ -130,13 +130,20 @@ class Frames(unittest.TestCase):
 
 class Bridge(unittest.TestCase):
     def test_local_and_paired(self):
+        archive = base / "dist/mare-px4.zip"
+        if not archive.exists():
+            archive = base.parent / "docs/mare-px4.zip"
+        self.assertTrue(
+            archive.is_file(),
+            "Missing both bridge ZIPs. Run npm --prefix frontend run build and python frontend/script/bundle.py.",
+        )
         with (
             TemporaryDirectory() as state,
             subprocess.Popen(
                 [
                     sys.executable,
                     "-S",
-                    str(base / "dist/mare-px4.zip"),
+                    str(archive),
                     "--test-ports",
                     "--state",
                     state,
