@@ -157,7 +157,6 @@ class Runtime(Router):
         except OSError:
             self.sock.close()
             raise
-        self.audit_worker = ThreadPoolExecutor(1, thread_name_prefix="mare-audit")
         self.archive_worker = ThreadPoolExecutor(1, thread_name_prefix="mare-archive")
         self.archive.defer = self.defer_archive
         for task in [self.receive, self.send_heartbeats, self.discover,self.load_worker]:
@@ -201,7 +200,7 @@ class Runtime(Router):
             self.sock.close()
         for thread in self.workers:
             thread.join(2)
-        for worker in (self.archive_worker, self.audit_worker):
+        for worker in (self.archive_worker,):
             if worker:
                 worker.shutdown(wait=True)
         self.camera.close()

@@ -6,6 +6,7 @@ import os
 import secrets
 import threading
 from collections import deque
+from concurrent.futures import Future
 from datetime import UTC, datetime
 from time import monotonic as clock
 
@@ -134,7 +135,9 @@ class Router:
         self.token = token or None
         self.tx = Sender(self)
         self.wake_heartbeat = threading.Event()
-        self.audit_worker = None
+        self.audit_slots={}
+        self.audit_guard=threading.Lock()
+        self.audit_fault=None
         self.unlocking = False
         self.sock = None
         self.events = deque(maxlen=120)
@@ -186,26 +189,42 @@ class Router:
         entry = dict(
             at=datetime.now(UTC).isoformat(),
             session=session,
-            system=self.rx.sid,
+            system=self.rx.sid,epoch=self.epoch,
             command=command,
             params=params,
             result=result,
             **fields,
         )
-        # A slow fsync (notably on /mnt/c) must not block the UDP reader.
-        # Reserve the action before waiting and revalidate it before flight I/O.
-        if self.audit_worker is None:
-            self.append_audit(entry)
-        else:
-            pending = self.audit_worker.submit(self.append_audit, entry)
-
-            def wake(_):
-                with self.cv:
-                    self.cv.notify_all()
-
-            pending.add_done_callback(wake)
-            self.cv.wait_for(pending.done)
-            pending.result()
+        # One outstanding write per lane. A delayed completion can only write
+        # evidence, never dispatch a command. No executor queue or shutdown join.
+        emergency=command in EMERGENCY
+        pending=self.audit_slots.get(emergency)
+        reason="No flight command dispatched." if result in ("REQUESTED","UNLOCK","WARNING_ACCEPTED","REJECTED_LOCAL") else (
+            "PX4 confirmation observed. Check vehicle before any retry." if result=="CONFIRMED"
+            else "Dispatch uncertain. Check PX4.")
+        try:
+            if pending and not pending.done():
+                raise OSError("writer busy")
+            future=Future()
+            self.audit_slots[emergency]=future
+            def store():
+                try:
+                    self.append_audit(entry)
+                except (OSError,ValueError) as exc:
+                    future.set_exception(exc)
+                else:
+                    future.set_result(None)
+                finally:
+                    with self.cv:
+                        self.cv.notify_all()
+            threading.Thread(target=store,daemon=True,name="mare-audit").start()
+            if not self.cv.wait_for(future.done,0.5 if emergency else 3):
+                raise TimeoutError("storage deadline exceeded")
+            future.result()
+        except (RuntimeError,OSError,ValueError) as error:
+            self.audit_fault="Audit persistence uncertain. "+reason
+            self.log(self.audit_fault,2,"Audit")
+            raise Refusal(self.audit_fault,503,fields.get("ack")) from error
         details = fields.get("ack") or fields.get("detail") or ""
         self.log(
             f"{session} · {command} · {result} {details}".strip(),
@@ -215,9 +234,11 @@ class Router:
 
     def append_audit(self, entry):
         self.state.mkdir(parents=True, exist_ok=True)
-        with (self.state / "commands.jsonl").open("a", encoding="utf8") as out:
-            out.write(json.dumps(entry, allow_nan=False) + "\n")
-            out.flush()
+        raw=(json.dumps(entry,allow_nan=False)+"\n").encode()
+        with (self.state/"commands.jsonl").open("ab",buffering=0) as out:
+            with self.audit_guard:
+                if out.write(raw)!=len(raw):
+                    raise OSError("partial audit write")
             os.fsync(out.fileno())
 
     def end_transfer(self):
@@ -392,6 +413,7 @@ class Router:
 
     def status(self, now):
         warnings = []
+        if self.audit_fault: warnings.append(self.audit_fault)
         if self.watchdog:
             warnings.append(self.watchdog)
         if self.rx.peer:
@@ -687,7 +709,7 @@ class Router:
         self.ready_to_start(gen, points)
         cmd = mav.MAV_CMD_DO_SET_MODE
         args = [mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 4, 4]
-        self.audit("start", {"mode_args": args}, self.session, "SENDING", mav_cmd=cmd)
+        self.audit("start", {"mode_args": args}, self.session, "SENDING",generation=gen, mav_cmd=cmd)
         self.ready_to_start(gen, points)
         started, ack = self.send_cmd(gen, cmd, args)
         return dict(**self.confirm(gen, started, ack, "Mission"), mav_cmd=cmd)
@@ -885,7 +907,9 @@ class Router:
                 gen = self.generation
                 self.active = action
                 self.until = clock() + LEASE
-                self.audit(action, params, session, "REQUESTED")
+                require(not self.audit_fault or action in EMERGENCY,
+                        "Audit degraded. Check storage and restart before ordinary commands.",503)
+                self.audit(action, params, session, "REQUESTED",generation=gen)
                 audited = True
                 self.tick(clock())
                 self.check(gen)
@@ -894,7 +918,9 @@ class Router:
                 if action == "kill":
                     require(clock() < challenge[1], "Confirmation expired", 403)
                 result = self.execute(gen, action, params, v)
-                self.audit(action, params, session, "CONFIRMED", **result)
+                audited=False  # do not retry a failed post-dispatch write
+                self.audit(action, params, session, "CONFIRMED",generation=gen,
+                           observed_phase=self.rx.phase(clock()), **result)
                 self.log(f"{action}: {result['ack']} · confirmed {result['confirmed']}")
                 return 200, result
             except (Refusal, OSError, ValueError) as e:
@@ -913,12 +939,12 @@ class Router:
                             action,
                             params,
                             session,
-                            "UNCONFIRMED",
+                            "UNCONFIRMED",generation=gen,
                             ack=err.ack,
                             detail=str(err),
                         )
-                    except (OSError, ValueError):
-                        self.log("Audit unavailable. Verify PX4 state.", 2)
+                    except (OSError, ValueError,Refusal):
+                        return 503,{"detail":str(err)+" Audit uncertain. Verify PX4 state.", "ack":err.ack}
                 return err.status, dict(detail=str(err), ack=err.ack)
             finally:
                 if gen == self.generation:
