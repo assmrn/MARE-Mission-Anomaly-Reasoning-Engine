@@ -5,7 +5,22 @@ import fs from "node:fs";
 const sample = JSON.parse(
   fs.readFileSync(new URL("./sitl-sample.json", import.meta.url), "utf8"),
 );
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const reply = (data) => ({ ok: true, status: 200, json: async () => data });
+
+// The browser deducts response latency from the heartbeat budget. Advance the
+// monotonic clock and browser timeouts together, independent of CI load.
+function browserClock(t) {
+  let now = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(performance, "now", () => now);
+  return async (ms) => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    await flush();
+  };
+}
+
 test("Actual SIH telemetry matches the UI contract", () => {
   const { vehicle: v } = readLink(sample);
   assert.equal(v.system_id, 1);
@@ -26,28 +41,60 @@ test("No live state from malformed, missing, or stale telemetry", () => {
   assert.throws(() => readLink({ ...sample, state: "waiting" }));
 });
 test("Expiry drops fields and does not restore demo readings on error", async (t) => {
+  const advance = browserClock(t);
   const late = {
     ...sample,
     vehicle: { ...sample.vehicle, heartbeat_age_ms: 2830 },
   };
-  t.mock.method(globalThis, "fetch", async () => Response.json(late));
+  t.mock.method(globalThis, "fetch", async () => reply(late));
   try {
     pair("test");
-    await sleep(20);
+    await flush();
+    await advance(169);
     assert.equal(usePx4.getState().state, "connected");
-    await sleep(190);
+    await advance(1);
     assert.equal(usePx4.getState().state, "lost");
     assert.match(usePx4.getState().reason, /Browser telemetry expired/);
     assert.equal(usePx4.getState().control, undefined);
     assert.equal(usePx4.getState().vehicle, null);
     assert.deepEqual(usePx4.getState().history, []);
-    globalThis.fetch.mock.mockImplementation(
-      async () => new Response(null, { status: 401 }),
-    );
+    globalThis.fetch.mock.mockImplementation(async () => ({
+      ok: false,
+      status: 401,
+    }));
     pair("wrong");
-    await sleep(25);
+    await flush();
     assert.equal(usePx4.getState().state, "error");
     assert.equal(usePx4.getState().vehicle, null);
+  } finally {
+    disconnect();
+  }
+});
+test("A first response already expired in transit cannot publish a live reading", async (t) => {
+  const advance = browserClock(t);
+  let finish;
+  t.mock.method(
+    globalThis,
+    "fetch",
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  try {
+    pair("test");
+    await advance(200);
+    finish(
+      reply({
+        ...sample,
+        vehicle: { ...sample.vehicle, heartbeat_age_ms: 2830 },
+      }),
+    );
+    await flush();
+    assert.equal(usePx4.getState().state, "error");
+    assert.match(usePx4.getState().reason, /Heartbeat expired/);
+    assert.equal(usePx4.getState().vehicle, null);
+    assert.deepEqual(usePx4.getState().history, []);
   } finally {
     disconnect();
   }
@@ -64,8 +111,8 @@ test("Disconnect discards pending responses", async (t) => {
   );
   pair("test");
   disconnect();
-  answer(Response.json(sample));
-  await sleep(25);
+  answer(reply(sample));
+  await flush();
   assert.equal(usePx4.getState().state, "demo");
   assert.equal(usePx4.getState().vehicle, null);
 });
@@ -133,22 +180,26 @@ test("Planner requires an armed airborne Hold with a position", async () => {
     assert.equal(canUploadMission({ ...v, ...change }), false);
 });
 test("Brief poll loss blanks readings and cannot move the heartbeat expiry", async (t) => {
+  const advance = browserClock(t);
   let count = 0;
   const nearExpiry = {
     ...sample,
     vehicle: { ...sample.vehicle, heartbeat_age_ms: 1830 },
   };
   t.mock.method(globalThis, "fetch", async () => {
-    if (count++ === 0) return Response.json(nearExpiry);
+    if (count++ === 0) return reply(nearExpiry);
     if (count === 2) throw new TypeError("transport temporarily unavailable");
     return new Promise(() => {});
   });
   try {
     pair("test");
-    await sleep(675);
+    await flush();
+    await advance(500);
     assert.equal(usePx4.getState().vehicle, null);
     assert.equal(usePx4.getState().state, "error");
-    await sleep(640);
+    await advance(200);
+    assert.equal(count, 3);
+    await advance(470);
     assert.equal(usePx4.getState().state, "lost");
   } finally {
     disconnect();
@@ -202,11 +253,11 @@ test("Graph never pairs independently fresh battery numbers", async (t) => {
     power_w: null,
   };
   t.mock.method(globalThis, "fetch", async () =>
-    Response.json({ ...sample, vehicle: { ...sample.vehicle, telemetry } }),
+    reply({ ...sample, vehicle: { ...sample.vehicle, telemetry } }),
   );
   try {
     pair("test");
-    await sleep(40);
+    await flush();
     assert.equal(usePx4.getState().history.at(-1).powerW, null);
   } finally {
     disconnect();
