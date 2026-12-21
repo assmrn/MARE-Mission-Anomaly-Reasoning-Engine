@@ -152,3 +152,79 @@ test("Brief poll loss blanks readings and cannot move the heartbeat expiry", asy
     disconnect();
   }
 });
+
+test("Legacy vibration suppressed and untrusted extended fields rejected", () => {
+  const v = sample.vehicle;
+  assert.equal(readLink(sample).vehicle.telemetry.vibration_m_s2, null);
+  for (const patch of [
+    { pwm: { "0:0": 1400 } },
+    { loss_pct: 101 },
+    { telemetry: { ...v.telemetry, rpm: ["healthy"] } },
+    {
+      assessment: {
+        ...v.assessment,
+        rules: { ...v.assessment.rules, charge: "SAFE" },
+      },
+    },
+  ]) {
+    assert.throws(() => readLink({ ...sample, vehicle: { ...v, ...patch } }));
+  }
+  assert.throws(() =>
+    readLink({ ...sample, control: { enabled: true, unlocked: "yes" } }),
+  );
+  const telemetry = {
+    ...v.telemetry,
+    coning_rad2: 4,
+    gyro_vibration_rad_s: 3,
+    vibration_m_s2: 0,
+    current_a: 10,
+    power_w: null,
+  };
+  assert.equal(
+    readLink({ ...sample, vehicle: { ...v, telemetry } }).vehicle.telemetry
+      .vibration_m_s2,
+    0,
+  );
+  assert.throws(() =>
+    readLink({
+      ...sample,
+      vehicle: { ...v, telemetry: { ...telemetry, power_w: 400 } },
+    }),
+  );
+});
+test("Graph never pairs independently fresh battery numbers", async (t) => {
+  const telemetry = {
+    ...sample.vehicle.telemetry,
+    current_a: 12,
+    voltage_v: 15,
+    power_w: null,
+  };
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ ...sample, vehicle: { ...sample.vehicle, telemetry } }),
+  );
+  try {
+    pair("test");
+    await sleep(40);
+    assert.equal(usePx4.getState().history.at(-1).powerW, null);
+  } finally {
+    disconnect();
+  }
+});
+test("No simulated operator identity or placeholder API in shell", () => {
+  for (const path of [
+    "store/authStore.ts",
+    "services/mockData.ts",
+    "services/api.ts",
+    "pages/login.tsx",
+  ])
+    assert.equal(
+      fs.existsSync(new URL("../src/" + path, import.meta.url)),
+      false,
+    );
+  const shell = fs.readFileSync(
+    new URL("../src/components/layout/app-layout.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(shell, /Replay/);
+  assert.doesNotMatch(shell, /CopilotWidget|RequireAuth/);
+});

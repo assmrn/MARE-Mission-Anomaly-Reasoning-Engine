@@ -16,11 +16,12 @@ const badgeVariants = cva(
       },
     },
     defaultVariants: { variant: "default" },
-  }
+  },
 );
 
 export interface BadgeProps
-  extends React.HTMLAttributes<HTMLSpanElement>,
+  extends
+    React.HTMLAttributes<HTMLSpanElement>,
     VariantProps<typeof badgeVariants> {
   dot?: boolean;
 }
@@ -36,7 +37,8 @@ function Badge({ className, variant, dot, children, ...props }: BadgeProps) {
             variant === "warning" && "bg-warning",
             variant === "destructive" && "bg-destructive",
             variant === "primary" && "bg-primary",
-            (!variant || variant === "default" || variant === "outline") && "bg-muted-foreground"
+            (!variant || variant === "default" || variant === "outline") &&
+              "bg-muted-foreground",
           )}
         />
       )}
@@ -45,4 +47,4 @@ function Badge({ className, variant, dot, children, ...props }: BadgeProps) {
   );
 }
 
-export { Badge, badgeVariants };
+export { Badge };

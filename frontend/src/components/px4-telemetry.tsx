@@ -1,3 +1,4 @@
+import { duration } from "@/lib/utils";
 import { Calibration } from "@/components/sitl-controls";
 import { usePx4, labels, chart } from "@/services/px4";
 import {
@@ -233,17 +234,19 @@ export function Px4Telemetry({ dashboard = false }: { dashboard?: boolean }) {
                 ["Voltage", fmt(t?.voltage_v, " V", 2)],
                 ["Battery cells", fmt(v?.cells, "", 0)],
                 ["Current", fmt(t?.current_a, " A", 2)],
-                [
-                  "Power",
-                  t?.voltage_v != null && t?.current_a != null
-                    ? fmt(t.voltage_v * t.current_a, " W")
-                    : "—",
-                ],
+                ["Power", fmt(t?.power_w, " W")],
                 [
                   "Throttle",
                   t?.command != null ? fmt(t.command * 100, "%", 0) : "—",
                 ],
-                ["Vibration magnitude", fmt(t?.vibration_m_s2, " m/s²", 2)],
+                ["Accelerometer vibration", fmt(t?.vibration_m_s2, " m/s²", 4)],
+                ["Gyro vibration", fmt(t?.gyro_vibration_rad_s, " rad/s", 5)],
+                [
+                  "Delta-angle coning",
+                  t?.coning_rad2 == null
+                    ? "—"
+                    : t.coning_rad2.toExponential(3) + " rad²",
+                ],
               ]}
             >
               <Trace field="batteryPct" unit="%" />
@@ -298,12 +301,9 @@ function Motors() {
   const v = usePx4((s) => s.vehicle);
   const pwm = v?.pwm ?? {},
     rpm = v?.telemetry.rpm;
-  const channels = [
-    ...new Set([
-      ...Object.keys(pwm).map(Number),
-      ...(rpm ?? []).map((_, i) => i + 1),
-    ]),
-  ].sort((a, b) => a - b);
+  const channels = Object.keys(pwm).sort((a, b) =>
+    a.localeCompare(b, "en", { numeric: true }),
+  );
   return (
     <Card>
       <CardHeader>
@@ -315,9 +315,8 @@ function Motors() {
           <table className="w-full tabular-nums text-left">
             <thead className="text-muted-foreground">
               <tr>
-                <th>Output</th>
+                <th>Servo port : channel</th>
                 <th>PWM</th>
-                <th>ESC RPM</th>
               </tr>
             </thead>
             <tbody>
@@ -325,32 +324,27 @@ function Motors() {
                 <tr key={i} className="border-b">
                   <td className="py-2">{i}</td>
                   <td>{fmt(pwm[i], " µs", 0)}</td>
-                  <td>{fmt(rpm?.[i - 1], "", 0)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         ) : (
-          <p>Unavailable · waiting for actuator or ESC data</p>
+          <p>PWM unavailable</p>
         )}
         <p className="mt-3 text-muted-foreground">
-          Servo channels and motor indices shown in reported order. Verify the
-          output mapping in PX4.
+          {rpm?.length
+            ? rpm.map((value, index) => (
+                <span className="block" key={index}>
+                  ESC {index + 1} · {fmt(value, " rpm", 0)}
+                </span>
+              ))
+            : "ESC RPM unavailable"}
+          PWM mapping is unverified. Collective throttle residuals cannot
+          isolate a motor fault.
         </p>
       </CardContent>
     </Card>
   );
-}
-
-export function duration(sec: number | null | undefined) {
-  if (sec == null) return "—";
-  return [
-    Math.floor(sec / 3600),
-    Math.floor(sec / 60) % 60,
-    Math.floor(sec) % 60,
-  ]
-    .map((n) => String(n).padStart(2, "0"))
-    .join(":");
 }
 
 function Timeline() {
