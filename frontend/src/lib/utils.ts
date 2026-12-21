@@ -22,3 +22,7 @@ export function formatDuration(totalSeconds: number): string {
 export function formatClock(date: Date): string {
   return date.toLocaleTimeString("en-US", { hour12: false });
 }
+
+export function duration(sec: number | null | undefined) {
+  return sec == null ? "—" : formatDuration(sec);
+}

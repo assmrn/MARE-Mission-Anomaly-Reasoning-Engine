@@ -1,5 +1,5 @@
 import { Toaster as Sonner } from "sonner";
-import { useTheme } from "@/lib/theme-provider";
+import { useTheme } from "@/lib/theme";
 
 export function Toaster() {
   const { resolvedTheme } = useTheme();
