@@ -41,8 +41,8 @@ Reinstall if using a non-editable wheel. Remove the lab example after use.
   names and a list of message names. Honor the discovery timeout on live links.
 - Emit time-ordered immutable Telemetry instances. Use seconds, discharge A,
   V, percentage points, collective command in [0, 1], a motor-indexed RPM tuple
-  and a nonnegative vibration magnitude in m/s². Set missing values to None.
-- Allowed phases are UNKNOWN, GROUND, TAKEOFF, FLIGHT, CLIMB, DESCENT and
+  and a nonnegative accelerometer vibration metric in m/s². Keep coning and gyro metrics separate. Preserve battery source IDs and measurement times for cached data. Set missing values to None.
+- Allowed phases are UNKNOWN, GROUND, TAKEOFF, FLIGHT, HOVER, CLIMB, DESCENT and
   LANDING. Never invent a phase or pass a sentinel through as a measurement.
 - Expire observations, isolate source IDs, release resources in close() and
   implement no actuation. Keep the source in a dedicated state directory.
