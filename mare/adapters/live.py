@@ -13,6 +13,10 @@ from pymavlink.dialects.v20 import ardupilotmega as mav
 
 from mare.schema import Cache, TelemetryAdapter, numeric, px4_vibration
 
+from mare.esc import register
+
+register(mav)
+
 # MAVLink message IDs supported by the installed dialect.
 STREAMS = {
     "HEARTBEAT": 1,
