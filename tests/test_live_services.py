@@ -42,7 +42,10 @@ def vehicle():
 class FlightData(TestCase):
     def test_sequence_wrap_reorder_expiry_and_ping(self):
         obs = Observations()
-        fields = lambda t: obs.fields(t, {}, vehicle(), None, 1)
+
+        def fields(t):
+            return obs.fields(t, {}, vehicle(), None, 1)
+
         for seq in (254, 255, 1, 1):
             obs.track(seq, 10)
         self.assertEqual(fields(10)["loss_pct"], 25)
@@ -74,6 +77,9 @@ class FlightData(TestCase):
                 tx.mission_item_reached_encode(0),
                 tx.nav_controller_output_encode(0, 0, 0, 0, 40, 0, 0, 0),
                 tx.servo_output_raw_encode(0, 0, 1400, 1495, 0, 65535, 0, 0, 0, 0),
+                tx.servo_output_raw_encode(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1600),
+                tx.servo_output_raw_encode(0, 1, 1300, 0, 0, 0, 0, 0, 0, 0),
+                tx.vibration_encode(0, 3, 4, 0, 0, 0, 0),
                 tx.battery_status_encode(
                     0, 0, 0, 0, [3900] * 4 + [65535] * 6, -1, -1, -1, 50
                 ),
@@ -85,7 +91,14 @@ class FlightData(TestCase):
             v = r.snapshot()["vehicle"]
             self.assertEqual(v["hdop"], 1.35)
             self.assertEqual(v["cells"], 4)
-            self.assertEqual(v["pwm"], {1: 1400, 2: 1495})
+            self.assertEqual(
+                v["pwm"], {"0:1": 1400, "0:2": 1495, "0:9": 1600, "1:1": 1300}
+            )
+            t = v["telemetry"]
+            self.assertEqual(
+                (t["coning_rad2"], t["gyro_vibration_rad_s"], t["vibration_m_s2"]),
+                (3, 4, 0),
+            )
             self.assertEqual(
                 v["mission"],
                 dict(

@@ -12,7 +12,7 @@ try:
 except ImportError:  # development outside the standalone zip
     from pymavlink.dialects.v20 import common as mav
 from mare.diagnosis import Monitor
-from mare.schema import CHANNELS, Cache
+from mare.schema import CHANNELS, Cache, px4_vibration
 
 # Some pymavlink releases predate common.xml #291. Register only the
 # receive layout so the normal MAVLink 2 parser still checks the frame CRC.
@@ -108,6 +108,7 @@ class Receiver:
         self.port = port
         self.peer = None
         self.sid = None
+        self.hb_serial = 0
         self.last_hb = None
         self.frames = {}
         self.cache = Cache()
@@ -116,7 +117,9 @@ class Receiver:
         self.companion = None
         self.on_extra = None
         self.monitor = Monitor(
-            SimpleNamespace(enabled=set(CHANNELS), identity=lambda: {})
+            SimpleNamespace(
+                enabled=set(CHANNELS), identity=lambda: {}, get=lambda key: None
+            )
         )
 
     def expire(self, now):
@@ -126,7 +129,6 @@ class Receiver:
             self.frames.clear()
             self.cache = Cache()
             self.monitor.window.values.clear()
-            print("PX4 heartbeat lost. Waiting for the same vehicle.", flush=True)
 
     def ingest(self, data, addr, now=None):
         now = time.monotonic() if now is None else now
@@ -156,11 +158,7 @@ class Receiver:
                     mav.MAV_TYPE_ONBOARD_CONTROLLER,
                 ):
                     continue
-                if self.peer is None:
-                    print(
-                        f"PX4 connected | system {sid} | UDP {self.port}",
-                        flush=True,
-                    )
+                self.hb_serial += 1
                 self.peer, self.sid, self.last_hb = addr, sid, now
             if self.peer is None:
                 continue
@@ -181,11 +179,10 @@ class Receiver:
                     now, command=m.throttle / 100 if m.throttle <= 100 else None
                 )
             elif name == "VIBRATION":
-                a = math.hypot(m.vibration_x, m.vibration_y, m.vibration_z)
                 self.cache.put(
                     now,
                     phase=self.phase(now),
-                    vibration_m_s2=a if math.isfinite(a) else None,
+                    **px4_vibration(m),
                 )
                 # Only the receive loop advances RMS, independent of HTTP polling.
                 self.monitor.window.rms(self.cache.snapshot(now))
@@ -263,7 +260,7 @@ class Receiver:
                 satellites=gps.satellites_visible
                 if gps and gps.satellites_visible != 255
                 else None,
-                telemetry=x.json(),
+                telemetry={**x.json(), "power_w": x.power_w},
                 assessment=self.monitor.assess(x, observe=False),
             ),
         )

@@ -30,6 +30,10 @@ class Observations:
             advance = (seq - self.sequence + 128) % 256 - 128
             if advance < 0:
                 old = self.sequence + advance
+                if advance < -32:
+                    self.window.clear()
+                    self.seen.clear()
+                    return
                 if old >= self.window[0][1]:
                     self.seen.add(old)
                 return
@@ -71,11 +75,11 @@ class Observations:
             self.reached = m.seq
         elif name == "NAV_CONTROLLER_OUTPUT":
             self.nav = (now, m.wp_dist)
-        elif name == "SERVO_OUTPUT_RAW" and m.port < 2:
+        elif name == "SERVO_OUTPUT_RAW" and 0 <= m.port < 256:
             for i in range(1, 17):
                 pwm = getattr(m, f"servo{i}_raw", 0)
                 if 500 <= pwm <= 2500:
-                    self.channels[8 * m.port + i] = (now, pwm)
+                    self.channels[(m.port, i)] = (now, pwm)
         elif name == "BATTERY_STATUS" and m.id == 0:
             cells = [v for v in [*m.voltages, *m.voltages_ext] if v not in (0, 65535)]
             self.cells = (
@@ -92,7 +96,11 @@ class Observations:
         cells = params.get("BAT1_N_CELLS")
         if not isinstance(cells, int) or not 1 <= cells <= 32:
             cells = self.cells[1] if self.cells and now - self.cells[0] <= 3 else None
-        pwm = {i: v for i, (t, v) in self.channels.items() if now - t <= 1.5}
+        pwm = {
+            f"{port}:{i}": v
+            for (port, i), (t, v) in self.channels.items()
+            if now - t <= 1.5
+        }
         current = total = distance = eta = progress = None
         if self.current and now - self.current[0] <= 3:
             _, seq, total = self.current
