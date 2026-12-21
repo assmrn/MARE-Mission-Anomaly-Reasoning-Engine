@@ -34,6 +34,7 @@ with zipfile.ZipFile(dist / "mare-px4.zip", "w", compression=zipfile.ZIP_DEFLATE
         "backend/control.py",
         "mare/__init__.py",
         "mare/schema.py",
+        "mare/esc.py",
         "mare/diagnosis.py",
         "LICENSE",
         "SITL.md",

@@ -535,13 +535,17 @@ class Flight(TestCase):
                     self.pos(),
                     self.p.vibration_encode(i, 0.01, 0, 0, 0, 0, 0),
                     self.sys(200 + i * 10, 16000 - i * 10),
+                    self.p.vfr_hud_encode(0,0,0,30+i,0,0),
+
                     at=t,
                 )
+                self.r.rx.cache.put(t,**{f"#{k}":3000+i*100 for k in range(4)})
                 self.r.sample(t)
                 self.r.sample(t + 0.01)
             self.assertEqual(len(self.r.record["v"]), 18)
             with patch("backend.runtime.clock", return_value=t):
                 self.assertEqual(self.r.calibration(dict(action="save"))[0], 200)
+                self.r.rx.cache.values.pop("vibration_m_s2")  # simulate reconnect before new readings
                 self.r.loaded = None
                 self.r.load()
                 self.feed(self.p.vibration_encode(30, 0.01, 0, 0, 0, 0, 0), at=t - 0.1)
@@ -555,8 +559,8 @@ class Flight(TestCase):
                 self.feed(self.p.vibration_encode(31, 0.01, 0, 0, 0, 0, 0), at=t)
                 a = self.r.snapshot()["vehicle"]["assessment"]
                 for k in ("power", "vibration", "sag"):
-                    self.assertEqual(a["rules"][k], "IN_RANGE")
-                self.assertEqual(a["rules"]["propulsion"], "UNKNOWN")
+                    self.assertEqual(a["rules"][k], "IN_RANGE",a)
+                self.assertEqual(a["rules"]["propulsion"], "IN_RANGE")
                 self.assertEqual(self.r.rx.monitor.phases[phase]["power"]["n"], 18)
                 self.assertIn("date", self.r.rx.monitor.phases[phase]["power"])
         self.assertEqual(set(self.r.rx.monitor.phases), {"HOVER", "FLIGHT"})
@@ -568,7 +572,9 @@ class Flight(TestCase):
         header = struct.pack("<BBBBBBBHB", 253, len(payload), 0, 0, 1, 1, 1, 291, 0)
         crc = mav.x25crc(header[1:] + payload + bytes([10])).crc
         packet = header + payload + struct.pack("<H", crc)
-        self.assertEqual(list(messages(packet))[0].get_type(), "ESC_STATUS")
+        from mare.adapters.live import mav as cli_mav
+        self.assertEqual(cli_mav.MAVLink(None).parse_char(packet).rpm[3],400)
+        self.assertEqual(next(messages(packet)).get_type(), "ESC_STATUS")
         with self.r.cv:
             self.r.rx.ingest(packet, PEER)
             self.assertEqual(

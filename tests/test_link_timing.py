@@ -15,6 +15,12 @@ from backend.runtime import Runtime
 
 class LinkTiming(unittest.TestCase):
     def test_continuous_heartbeat_under_slow_mission_and_io(self):
+        self.run_link(False)
+
+    def test_slow_baseline_disk_keeps_rx_tx_and_lease(self):
+        self.run_link(True)
+
+    def run_link(self,calibration):
         with (
             tempfile.TemporaryDirectory() as state,
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as px,
@@ -123,6 +129,31 @@ class LinkTiming(unittest.TestCase):
                 def call(action, p=None):
                     return r.dispatch(action, p or {}, "Bearer " + token, auth["lease"])
 
+                if calibration:
+                    from mare.schema import Telemetry
+                    import os
+                    with r.cv:
+                        self.assertTrue(r.cv.wait_for(lambda:r.loaded and not r.loading,2))
+                    self.assertEqual(r.calibration({"action":"record","phase":"FLIGHT"})[0],200)
+                    with r.cv:
+                        r.record["v"]=[Telemetry(i*.2,"FLIGHT",vibration_m_s2=.1) for i in range(20)]
+                    original=os.replace
+                    observations=[]
+                    def slow_replace(src,dst):
+                        for _ in range(5):
+                            time.sleep(.65)
+                            observations.append((r.rx.hb_serial,r.hb_count,r.lease))
+                        original(src,dst)
+                    with patch("backend.runtime.os.replace",slow_replace):
+                        result=r.calibration({"action":"save"})
+                    self.assertEqual(result[0],200,result)
+                    self.assertTrue(all(a[0]<b[0] for a,b in zip(observations,observations[1:])))
+                    self.assertTrue(all(o[2]==auth["lease"] for o in observations))
+                    self.assertGreaterEqual(observations[-1][1]-observations[0][1],2)
+                    self.assertGreaterEqual(len(heartbeats),4)
+                    self.assertLessEqual(r.hb_max_gap,1.5)
+                    self.assertEqual(call("pulse")[0],200)
+                    return
                 points = [
                     dict(kind=k, lat=47 + i * 0.0001, lng=8, alt=5)
                     for i, k in enumerate(("origin", "waypoint", "destination"))
