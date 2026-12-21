@@ -12,9 +12,8 @@ try:
 except ImportError:  # development outside the standalone zip
     from pymavlink.dialects.v20 import common as mav
 from mare.diagnosis import Monitor
-from mare.schema import CHANNELS, Cache, px4_vibration
-
 from mare.esc import register
+from mare.schema import CHANNELS, Cache, px4_vibration
 
 register(mav)
 
@@ -102,9 +101,7 @@ class Receiver:
         self.companion = None
         self.on_extra = None
         self.monitor = Monitor(
-            SimpleNamespace(
-                enabled=set(CHANNELS), identity=lambda: {}, get=lambda key: None
-            )
+            SimpleNamespace(enabled=set(CHANNELS), identity=dict, get=lambda key: None)
         )
 
     def expire(self, now):
@@ -197,12 +194,12 @@ class Receiver:
     def snapshot(self, now=None):
         now = time.monotonic() if now is None else now
         self.expire(now)
-        result = dict(
-            version=1,
-            udp_port=self.port,
-            vehicle=None,
-            state="waiting" if self.sid is None else "lost",
-        )
+        result = {
+            "version": 1,
+            "udp_port": self.port,
+            "vehicle": None,
+            "state": "waiting" if self.sid is None else "lost",
+        }
         if not self.peer:
             return result
 
@@ -222,31 +219,31 @@ class Receiver:
             pos
             and -900000000 <= pos.lat <= 900000000
             and -1800000000 <= pos.lon <= 1800000000
+            and (pos.lat or pos.lon or (gps and gps.fix_type >= 3))
         ):
-            if pos.lat or pos.lon or (gps and gps.fix_type >= 3):
-                position = dict(
-                    lat=pos.lat / 1e7,
-                    lon=pos.lon / 1e7,
-                    relative_m=pos.relative_alt / 1000,
-                    amsl_m=pos.alt / 1000,
-                    speed_ms=math.hypot(pos.vx, pos.vy) / 100,
-                    heading_deg=pos.hdg / 100 if pos.hdg < 36000 else None,
-                )
+            position = {
+                "lat": pos.lat / 1e7,
+                "lon": pos.lon / 1e7,
+                "relative_m": pos.relative_alt / 1000,
+                "amsl_m": pos.alt / 1000,
+                "speed_ms": math.hypot(pos.vx, pos.vy) / 100,
+                "heading_deg": pos.hdg / 100 if pos.hdg < 36000 else None,
+            }
         result.update(
             state="connected",
-            vehicle=dict(
-                system_id=self.sid,
-                heartbeat_age_ms=int((now - self.last_hb) * 1000),
-                armed=armed,
-                flight_mode=flight_mode(hb),
-                position=position,
-                hdop=gps.eph / 100 if gps and gps.eph != 65535 else None,
-                fix=gps.fix_type if gps and gps.fix_type <= 8 else None,
-                satellites=gps.satellites_visible
+            vehicle={
+                "system_id": self.sid,
+                "heartbeat_age_ms": int((now - self.last_hb) * 1000),
+                "armed": armed,
+                "flight_mode": flight_mode(hb),
+                "position": position,
+                "hdop": gps.eph / 100 if gps and gps.eph != 65535 else None,
+                "fix": gps.fix_type if gps and gps.fix_type <= 8 else None,
+                "satellites": gps.satellites_visible
                 if gps and gps.satellites_visible != 255
                 else None,
-                telemetry={**x.json(), "power_w": x.power_w},
-                assessment=self.monitor.assess(x, observe=False),
-            ),
+                "telemetry": {**x.json(), "power_w": x.power_w},
+                "assessment": self.monitor.assess(x, observe=False),
+            },
         )
         return result

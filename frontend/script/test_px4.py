@@ -12,8 +12,8 @@ from tempfile import TemporaryDirectory
 
 base = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(base.parent))
-from backend.px4 import Receiver, mav
 from backend.control import STREAMS
+from backend.px4 import Receiver, mav
 
 
 def heartbeat(tx, autopilot=12, v1=False):
@@ -86,14 +86,14 @@ class Frames(unittest.TestCase):
             v = self.send(heartbeat(self.tx, v1=v1) + readings(self.tx))["vehicle"]
             self.assertEqual(
                 v["position"],
-                dict(
-                    lat=47.2,
-                    lon=8.47,
-                    relative_m=18.75,
-                    amsl_m=502,
-                    speed_ms=5,
-                    heading_deg=123.45,
-                ),
+                {
+                    "lat": 47.2,
+                    "lon": 8.47,
+                    "relative_m": 18.75,
+                    "amsl_m": 502,
+                    "speed_ms": 5,
+                    "heading_deg": 123.45,
+                },
             )
             self.assertEqual(v["satellites"], 11)
             self.assertEqual(v["telemetry"]["current_a"], 3.2)

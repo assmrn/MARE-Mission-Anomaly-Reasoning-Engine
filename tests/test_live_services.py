@@ -20,23 +20,24 @@ from backend.weather import Weather, normalize
 
 
 def vehicle():
-    return dict(
-        flight_mode="Mission",
-        position=dict(speed_ms=5, lat=47.397971, lon=8.546164),
-        fix=3,
-        system_id=1,
-        armed=True,
-        telemetry=dict(
-            phase="FLIGHT",
-            remaining_pct=50,
-            voltage_v=15.6,
-            current_a=None,
-            vibration_m_s2=0.01,
-        ),
-        assessment=dict(
-            rules=dict(charge="ALERT", propulsion="UNKNOWN"), unknown_reasons={}
-        ),
-    )
+    return {
+        "flight_mode": "Mission",
+        "position": {"speed_ms": 5, "lat": 47.397971, "lon": 8.546164},
+        "fix": 3,
+        "system_id": 1,
+        "armed": True,
+        "telemetry": {
+            "phase": "FLIGHT",
+            "remaining_pct": 50,
+            "voltage_v": 15.6,
+            "current_a": None,
+            "vibration_m_s2": 0.01,
+        },
+        "assessment": {
+            "rules": {"charge": "ALERT", "propulsion": "UNKNOWN"},
+            "unknown_reasons": {},
+        },
+    }
 
 
 class FlightData(TestCase):
@@ -51,7 +52,7 @@ class FlightData(TestCase):
         self.assertEqual(fields(10)["loss_pct"], 25)
         obs.track(0, 10.1)
         self.assertEqual(fields(10.1)["loss_pct"], 0)
-        obs.track(160,10.2)
+        obs.track(160, 10.2)
         self.assertIsNone(fields(10.2)["loss_pct"])
         tx = Mock()
         obs.ping(tx, 11)
@@ -103,15 +104,15 @@ class FlightData(TestCase):
             )
             self.assertEqual(
                 v["mission"],
-                dict(
-                    current=1,
-                    total=4,
-                    reached=0,
-                    progress=25,
-                    elapsed_s=0,
-                    wp_dist=40,
-                    eta_s=8,
-                ),
+                {
+                    "current": 1,
+                    "total": 4,
+                    "reached": 0,
+                    "progress": 25,
+                    "elapsed_s": 0,
+                    "wp_dist": 40,
+                    "eta_s": 8,
+                },
             )
             self.assertIsNone(v["telemetry"]["current_a"])
             old = r.observations.fields(r.rx.last_hb + 5, {}, v, None, 5)
@@ -168,15 +169,18 @@ class FlightData(TestCase):
 class Services(TestCase):
     @patch("backend.weather.urlopen")
     def test_forecast_location_ttl_and_partial_response(self, get):
-        current = dict(
-            time="2026-12-20T00:00",
-            temperature_2m=20,
-            wind_speed_10m=4,
-            wind_gusts_10m=5,
-            precipitation=0,
-            weather_code=2,
-        )
-        payload = dict(current=current, hourly={k: [v] * 8 for k, v in current.items()})
+        current = {
+            "time": "2026-12-20T00:00",
+            "temperature_2m": 20,
+            "wind_speed_10m": 4,
+            "wind_gusts_10m": 5,
+            "precipitation": 0,
+            "weather_code": 2,
+        }
+        payload = {
+            "current": current,
+            "hourly": {k: [v] * 8 for k, v in current.items()},
+        }
         w = Weather()
         self.assertIn("error", w.get(None))
         self.assertIn("error", w.get(dict(vehicle(), fix=2)))
@@ -195,12 +199,13 @@ class Services(TestCase):
 
     def test_fallback_only_uses_live_data(self):
         ctx = copilot.context(
-            dict(
-                vehicle=vehicle(),
-                control=dict(
-                    warnings=["stale"], events=[dict(source="PX4", text="Check GPS")]
-                ),
-            ),
+            {
+                "vehicle": vehicle(),
+                "control": {
+                    "warnings": ["stale"],
+                    "events": [{"source": "PX4", "text": "Check GPS"}],
+                },
+            },
             {},
         )
         with patch.dict(os.environ, GEMINI_API_KEY=""):
@@ -233,64 +238,89 @@ class Services(TestCase):
             patch.dict(os.environ, GEMINI_API_KEY="test"),
             patch.dict(sys.modules, {"google": NS(genai=sdk), "google.genai": sdk}),
         ):
-            ctx=copilot.context({"vehicle":vehicle(),"control":{"events":[],"warnings":[]}}, {})
-            ctx["battery_pct"]=12
-            for unsafe in ("Battery 99%. Safe to fly.","Safe to fly","battery\nArm now",""):
-                client.models.generate_content.return_value.text=unsafe
-                out=copilot.answer("Question",ctx)
-                self.assertEqual(out,copilot.local(ctx))
-                self.assertIn("12%",out["answer"])
-                self.assertNotIn("99%",out["answer"])
-            client.models.generate_content.return_value.text="battery"
-            out=copilot.answer("Question",ctx)
-        self.assertIn("Gemini topic",out["source"])
-        self.assertIn("12%",out["answer"])
-        data=json.loads(client.models.generate_content.call_args.kwargs["contents"])
-        self.assertEqual(data,{"question":"Question","observations":ctx})
+            ctx = copilot.context(
+                {"vehicle": vehicle(), "control": {"events": [], "warnings": []}}, {}
+            )
+            ctx["battery_pct"] = 12
+            for unsafe in (
+                "Battery 99%. Safe to fly.",
+                "Safe to fly",
+                "battery\nArm now",
+                "",
+            ):
+                client.models.generate_content.return_value.text = unsafe
+                out = copilot.answer("Question", ctx)
+                self.assertEqual(out, copilot.local(ctx))
+                self.assertIn("12%", out["answer"])
+                self.assertNotIn("99%", out["answer"])
+            client.models.generate_content.return_value.text = "battery"
+            out = copilot.answer("Question", ctx)
+        self.assertIn("Gemini topic", out["source"])
+        self.assertIn("12%", out["answer"])
+        data = json.loads(client.models.generate_content.call_args.kwargs["contents"])
+        self.assertEqual(data, {"question": "Question", "observations": ctx})
 
     def test_copilot_rechecks_live_context(self):
-        runtime=Runtime()
-        old={"vehicle":vehicle(),"control":{"warnings":[],"events":[]}}
-        new={"vehicle":vehicle(),"control":old["control"]}
-        new["vehicle"]["telemetry"]["remaining_pct"]=12
-        with patch.object(runtime,"forecast",return_value={}),patch.object(runtime,"snapshot",side_effect=[old,new,old,old,old,{"vehicle":None}]),patch("backend.runtime.clock",side_effect=[1,2,2,12,12]),patch("backend.runtime.answer",return_value={"answer":"old"}):
-            self.assertIn("12%",runtime.chat({"question":"status"})[1]["answer"])
-            self.assertEqual(runtime.chat({"question":"status"})[1]["source"],"Local rules")
-            self.assertEqual(runtime.chat({"question":"status"})[0],409)
+        runtime = Runtime()
+        old = {"vehicle": vehicle(), "control": {"warnings": [], "events": []}}
+        new = {"vehicle": vehicle(), "control": old["control"]}
+        new["vehicle"]["telemetry"]["remaining_pct"] = 12
+        with (
+            patch.object(runtime, "forecast", return_value={}),
+            patch.object(
+                runtime,
+                "snapshot",
+                side_effect=[old, new, old, old, old, {"vehicle": None}],
+            ),
+            patch("backend.runtime.clock", side_effect=[1, 2, 2, 12, 12]),
+            patch("backend.runtime.answer", return_value={"answer": "old"}),
+        ):
+            self.assertIn("12%", runtime.chat({"question": "status"})[1]["answer"])
+            self.assertEqual(
+                runtime.chat({"question": "status"})[1]["source"], "Local rules"
+            )
+            self.assertEqual(runtime.chat({"question": "status"})[0], 409)
 
     def test_disconnect_does_not_escape_http_boundary(self):
         from bridge.__main__ import Handler
-        handler=object.__new__(Handler)
-        handler.path="/test"
-        for error in (BrokenPipeError,ConnectionResetError):
-            with patch.object(handler,"send_reply",side_effect=error):
-                handler.close_connection=False
-                handler.reply(200,b"response")
+
+        handler = object.__new__(Handler)
+        handler.path = "/test"
+        for error in (BrokenPipeError, ConnectionResetError):
+            with patch.object(handler, "send_reply", side_effect=error):
+                handler.close_connection = False
+                handler.reply(200, b"response")
                 self.assertTrue(handler.close_connection)
 
     def test_bounded_archive_survives_interrupted_write(self):
-        with TemporaryDirectory() as state,patch("backend.archive.MAX_RECORDS",3):
-            a=Archive(Path(state),Mock())
+        with TemporaryDirectory() as state, patch("backend.archive.MAX_RECORDS", 3):
+            a = Archive(Path(state), Mock())
             for i in range(6):
-                a.armed=False
-                a.observe(vehicle(),i)
-                a.finish(str(i),i+1)
-            self.assertEqual([row["outcome"] for row in a.records],["5","4","3"])
-            with patch("backend.archive.os.replace",side_effect=OSError()),self.assertRaises(OSError):
+                a.armed = False
+                a.observe(vehicle(), i)
+                a.finish(str(i), i + 1)
+            self.assertEqual([row["outcome"] for row in a.records], ["5", "4", "3"])
+            with (
+                patch("backend.archive.os.replace", side_effect=OSError()),
+                self.assertRaises(OSError),
+            ):
                 a.persist([])
-            self.assertEqual(Archive(Path(state),Mock()).records,a.records)
-            runtime=Runtime(state=state)
-            for i in range(10):runtime.defer_archive((i,))
-            self.assertEqual(runtime.archive_pending,(9,))
+            self.assertEqual(Archive(Path(state), Mock()).records, a.records)
+            runtime = Runtime(state=state)
+            for i in range(10):
+                runtime.defer_archive((i,))
+            self.assertEqual(runtime.archive_pending, (9,))
 
     def test_late_camera_encoding_cannot_republish(self):
-        cam=camera.Cameras()
-        cam.subscribed["rgb"]="/a"
+        cam = camera.Cameras()
+        cam.subscribed["rgb"] = "/a"
+
         def late(*args):
-            cam.generation["rgb"]=2
+            cam.generation["rgb"] = 2
             return b"late"
-        with patch("backend.camera.jpeg",side_effect=late):
-            cam.capture("rgb","/a",None)
+
+        with patch("backend.camera.jpeg", side_effect=late):
+            cam.capture("rgb", "/a", None)
         self.assertFalse(cam.fresh("rgb"))
 
     @patch.dict(os.environ, MARE_DEPTH_TOPIC="", MARE_RGB_TOPIC="")
@@ -301,7 +331,7 @@ class Services(TestCase):
         names = [depth, camera.DEFAULT_RGB, "/model/other/sensor/aa/image"]
         self.assertEqual(
             camera.topics(names, "x500_depth_0"),
-            dict(rgb=camera.DEFAULT_RGB, depth=depth),
+            {"rgb": camera.DEFAULT_RGB, "depth": depth},
         )
 
     def test_rgb_depth_mjpeg_stale_suppression(self):

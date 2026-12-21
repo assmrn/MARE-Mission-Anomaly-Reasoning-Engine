@@ -11,9 +11,8 @@ from urllib.parse import urlsplit
 import serial
 from pymavlink.dialects.v20 import ardupilotmega as mav
 
-from mare.schema import Cache, TelemetryAdapter, numeric, px4_vibration
-
 from mare.esc import register
+from mare.schema import Cache, TelemetryAdapter, numeric, px4_vibration
 
 register(mav)
 

@@ -71,40 +71,40 @@ def fake(family=12, esc=True):
 class Discovery(unittest.TestCase):
     def scenario(self, family, esc=True):
         link = fake(family, esc)
-        with patch("mare.adapters.live.open_link", return_value=link):
-            with select("udp://:14540") as a:
-                self.assertIsInstance(
-                    a, PX4LiveAdapter if family == 12 else ArduPilotAdapter
-                )
-                info = a.discover(0.5)
-                row = next(a.samples())
-                self.assertEqual(Telemetry(**row.json()), row)
-                self.assertEqual(row.phase, "FLIGHT")
-                self.assertEqual(
-                    (row.voltage_v, row.current_a, row.remaining_pct), (16, 8.1, 1)
-                )
-                self.assertEqual(row.vibration_m_s2, 0 if family == 12 else 5)
-                self.assertEqual(info["firmware"], "1.15.2+type255")
-                self.assertEqual(info["chemistry"], "LIPO")
-                self.assertEqual(info["motor_count"], 4)
-                self.assertEqual(info["battery_cells"], 4)
-                self.assertIn("BATTERY_STATUS", info["messages"])
-                self.assertTrue(link.mav.param_request_read_send.called)
-                commands = {
-                    c.args[2] for c in link.mav.command_long_send.call_args_list
-                }
-                self.assertEqual(
-                    commands,
-                    {mav.MAV_CMD_REQUEST_MESSAGE, mav.MAV_CMD_SET_MESSAGE_INTERVAL},
-                )
-                self.assertEqual(
-                    {c[0] for c in link.mav.method_calls},
-                    {"command_long_send", "param_request_read_send"},
-                )
-                self.assertEqual("rpm" in info["channels"], esc)
-                if esc:
-                    self.assertEqual(row.rpm, (5100,) * 4)
-                return info, row
+        with (
+            patch("mare.adapters.live.open_link", return_value=link),
+            select("udp://:14540") as a,
+        ):
+            self.assertIsInstance(
+                a, PX4LiveAdapter if family == 12 else ArduPilotAdapter
+            )
+            info = a.discover(0.5)
+            row = next(a.samples())
+            self.assertEqual(Telemetry(**row.json()), row)
+            self.assertEqual(row.phase, "FLIGHT")
+            self.assertEqual(
+                (row.voltage_v, row.current_a, row.remaining_pct), (16, 8.1, 1)
+            )
+            self.assertEqual(row.vibration_m_s2, 0 if family == 12 else 5)
+            self.assertEqual(info["firmware"], "1.15.2+type255")
+            self.assertEqual(info["chemistry"], "LIPO")
+            self.assertEqual(info["motor_count"], 4)
+            self.assertEqual(info["battery_cells"], 4)
+            self.assertIn("BATTERY_STATUS", info["messages"])
+            self.assertTrue(link.mav.param_request_read_send.called)
+            commands = {c.args[2] for c in link.mav.command_long_send.call_args_list}
+            self.assertEqual(
+                commands,
+                {mav.MAV_CMD_REQUEST_MESSAGE, mav.MAV_CMD_SET_MESSAGE_INTERVAL},
+            )
+            self.assertEqual(
+                {c[0] for c in link.mav.method_calls},
+                {"command_long_send", "param_request_read_send"},
+            )
+            self.assertEqual("rpm" in info["channels"], esc)
+            if esc:
+                self.assertEqual(row.rpm, (5100,) * 4)
+            return info, row
 
     def test_px4_quad(self):
         info, _ = self.scenario(12)

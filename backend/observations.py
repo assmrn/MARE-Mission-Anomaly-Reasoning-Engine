@@ -126,18 +126,18 @@ class Observations:
             speed = (vehicle.get("position") or {}).get("speed_ms")
             if speed and speed >= 0.5:
                 eta = round(distance / speed)
-        return dict(
-            cells=cells,
-            pwm=pwm,
-            loss_pct=loss,
-            rtt_ms=self.rtt[1] if self.rtt and now - self.rtt[0] <= 6 else None,
-            mission=dict(
-                current=current,
-                total=total,
-                reached=self.reached,
-                wp_dist=distance,
-                elapsed_s=elapsed,
-                eta_s=eta,
-                progress=progress,
-            ),
-        )
+        return {
+            "cells": cells,
+            "pwm": pwm,
+            "loss_pct": loss,
+            "rtt_ms": self.rtt[1] if self.rtt and now - self.rtt[0] <= 6 else None,
+            "mission": {
+                "current": current,
+                "total": total,
+                "reached": self.reached,
+                "wp_dist": distance,
+                "elapsed_s": elapsed,
+                "eta_s": eta,
+                "progress": progress,
+            },
+        }
