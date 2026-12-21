@@ -45,11 +45,11 @@ def normalize(data):
     hours = [metrics({k: v[i] for k, v in hourly.items()}) for i in range(8)]
     wind = max(current["wind"], current["gust"])
     risk = (
-        "No-Fly"
+        "High weather risk"
         if wind >= 12 or current["rain"] >= 1 or current["code"] >= 95
         else "Caution"
         if wind >= 7 or current["rain"] > 0 or current["code"] >= 45
-        else "Safe to Fly"
+        else "Below weather thresholds"
     )
     return dict(current=current, hours=hours, badge=risk)
 

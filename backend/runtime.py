@@ -5,7 +5,6 @@ import os
 import socket
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,7 +23,7 @@ from .control import (
     COMPONENT,
 )
 from .camera import Cameras
-from .copilot import answer, context
+from .copilot import answer, context, local
 from .weather import Weather, coordinates
 from .archive import Archive
 from .observations import Observations
@@ -39,7 +38,7 @@ class Runtime(Router):
         self.load_job = self.loading = self.saving = None
         self.loaded = None
         self.workers = []
-        self.archive_worker = None
+        self.archive_pending = None
         self.observations = Observations()
         self.rx.on_extra = lambda seq, stamp: self.observations.track(seq, stamp)
         self.archive = Archive(self.state, self.log)
@@ -74,10 +73,21 @@ class Runtime(Router):
             return 429, {"detail": "Another explanation is being generated."}
         try:
             forecast = self.forecast()
-            snapshot = self.snapshot()
-            response = answer(p["question"], context(snapshot, forecast))
-            if not self.snapshot()["vehicle"]:
-                return 409, {"detail": "Live context lost. Check the link."}
+            started=clock()
+            epoch=self.epoch
+            snapshot=self.snapshot()
+            ctx=context(snapshot,forecast)
+            if not ctx:
+                return 409,{"detail":"Live context unavailable. Check the link."}
+            response=answer(p["question"],ctx)
+            fresh=self.snapshot()
+            if not fresh["vehicle"] or self.epoch!=epoch:
+                return 409,{"detail":"Live context lost. Check the link."}
+            if coordinates(snapshot["vehicle"])!=coordinates(fresh["vehicle"]):
+                forecast={}
+            current=context(fresh,forecast)
+            if clock()-started>5 or current!=ctx:
+                response=local(current)
             return 200, response
         finally:
             self.chat_limit.release()
@@ -105,6 +115,7 @@ class Runtime(Router):
             now = clock()
             if now - self.last_alerts.get(text, -100) > 10:
                 self.archive.active["anomalies"] += 1
+                if len(self.last_alerts)>=256: self.last_alerts.pop(next(iter(self.last_alerts)))
                 self.last_alerts[text] = now
 
     def update_flight(self, now, force=False):
@@ -142,10 +153,10 @@ class Runtime(Router):
         result = super().execute(gen, action, p, v)
         if action == "upload":
             self.observations.reset_plan()
-        if action in ("abort", "kill"):
-            self.archive.finish(
-                "Aborted" if action == "abort" else "Force-disarmed", clock()
-            )
+        if action=="abort" and self.archive.active:
+            self.archive.active["mission_aborted"]=True
+        if action=="kill":
+            self.archive.finish("Force-disarmed",clock())
         return result
 
     def start(self):
@@ -157,9 +168,8 @@ class Runtime(Router):
         except OSError:
             self.sock.close()
             raise
-        self.archive_worker = ThreadPoolExecutor(1, thread_name_prefix="mare-archive")
         self.archive.defer = self.defer_archive
-        for task in [self.receive, self.send_heartbeats, self.discover,self.load_worker]:
+        for task in [self.receive, self.send_heartbeats, self.discover,self.load_worker,self.store_archive]:
             thread = threading.Thread(
                 target=task, daemon=True, name="mare-" + task.__name__
             )
@@ -167,14 +177,22 @@ class Runtime(Router):
             thread.start()
 
     def defer_archive(self, records):
-        def save():
+        # A newer bounded snapshot includes all retained rows of the older one.
+        with self.cv:
+            self.archive_pending=records
+            self.cv.notify_all()
+
+    def store_archive(self):
+        while True:
+            with self.cv:
+                self.cv.wait_for(lambda:self.archive_pending or self.stop.is_set())
+                records,self.archive_pending=self.archive_pending,None
+                if not records:return
             try:
                 self.archive.persist(records)
             except (OSError, ValueError):
                 with self.cv:
                     self.log("Failed to persist flight archive. Check storage.", 3)
-
-        self.archive_worker.submit(save)
 
     def send_heartbeats(self):
         # Do not wait on the telemetry condition, HTTP pools or disk. The
@@ -200,9 +218,6 @@ class Runtime(Router):
             self.sock.close()
         for thread in self.workers:
             thread.join(2)
-        for worker in (self.archive_worker,):
-            if worker:
-                worker.shutdown(wait=True)
         self.camera.close()
 
     def receive(self):

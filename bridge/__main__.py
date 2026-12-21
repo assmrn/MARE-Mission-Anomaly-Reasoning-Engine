@@ -20,6 +20,12 @@ ENDPOINT = "/v1/px4"
 
 
 class Handler(BaseHTTPRequestHandler):
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError,ConnectionResetError,TimeoutError):
+            self.close_connection=True
+
     def log_message(self, *args):
         pass
 
@@ -28,6 +34,12 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(4)
 
     def reply(self, code, body=b"", mime="text/plain"):
+        try:
+            self.send_reply(code,body,mime)
+        except (BrokenPipeError,ConnectionResetError,TimeoutError):
+            self.close_connection=True
+
+    def send_reply(self,code,body,mime):
         self.send_response(code)
         if self.path == "/" and code == 200:
             self.send_header(
@@ -152,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(413)
             p = json.loads(self.rfile.read(n))
             json.dumps(p, allow_nan=False)
-        except (ValueError, RecursionError):
+        except (ValueError, RecursionError,OverflowError):
             return self.reply(400)
         if self.path in ("/v1/calibrate", "/api/copilot/chat"):
             if not self.viewer():
