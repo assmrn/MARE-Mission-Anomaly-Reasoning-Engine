@@ -2,10 +2,14 @@
 
 import http.client
 import json
+import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -129,7 +133,7 @@ class Frames(unittest.TestCase):
 
 
 class Bridge(unittest.TestCase):
-    def test_local_and_paired(self):
+    def archive(self):
         archive = base / "dist/mare-px4.zip"
         if not archive.exists():
             archive = base.parent / "docs/mare-px4.zip"
@@ -137,6 +141,120 @@ class Bridge(unittest.TestCase):
             archive.is_file(),
             "Missing both bridge ZIPs. Run npm --prefix frontend run build and python frontend/script/bundle.py.",
         )
+        return archive
+
+    def test_zip_control_over_isolated_http(self):
+        # Run the bundled Handler and Runtime, with ephemeral loopback sockets
+        # and a mock peer. The shipped --test-ports mode stays read-only.
+        driver = """
+import os,sys,runpy,json
+from http.server import ThreadingHTTPServer
+sys.path.insert(0,sys.argv[1])
+bridge=runpy.run_path(sys.argv[1],run_name="test_bridge")
+r=bridge["Runtime"](0,sys.argv[2],os.environ["MARE_CONTROL_TOKEN"])
+r.start()
+with ThreadingHTTPServer(("127.0.0.1",0),bridge["Handler"]) as server:
+    server.runtime=r
+    server.hosts={"127.0.0.1:"+str(server.server_port)}
+    print(json.dumps([server.server_port,r.rx.port]),flush=True)
+    server.serve_forever()
+"""
+        secret = secrets.token_urlsafe(32)
+        with (
+            TemporaryDirectory() as state,
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer,
+            subprocess.Popen(
+                [sys.executable, "-S", "-c", driver, str(self.archive()), state],
+                stdout=subprocess.PIPE,
+                env={**os.environ, "MARE_CONTROL_TOKEN": secret},
+            ) as child,
+        ):
+            stopped = threading.Event()
+            worker = None
+            try:
+                http_port, udp = json.loads(child.stdout.readline())
+                peer.bind(("127.0.0.1", 0))
+                peer.settimeout(0.05)
+                px = tx()
+                sent = []
+
+                def simulate():
+                    armed = False
+
+                    def send(message):
+                        peer.sendto(message.pack(px), ("127.0.0.1", udp))
+                        px.seq = (px.seq + 1) % 256
+
+                    while not stopped.is_set():
+                        send(
+                            px.heartbeat_encode(
+                                2, 12, 129 if armed else 1, (4 << 16) | (3 << 24), 4
+                            )
+                        )
+                        send(px.extended_sys_state_encode(0, 1))
+                        try:
+                            packet, _ = peer.recvfrom(4096)
+                        except TimeoutError:
+                            continue
+                        m = mav.MAVLink(None).parse_char(packet)
+                        if m.get_type() == "COMMAND_LONG":
+                            if m.command != 511:
+                                sent.append(m.command)
+                                armed = True
+                            send(px.command_ack_encode(m.command, 0, 0, 0, 245, 190))
+
+                worker = threading.Thread(target=simulate, daemon=True)
+                worker.start()
+
+                def post(action, body, **headers):
+                    conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=4)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/v1/control/" + action,
+                            json.dumps(body),
+                            headers={"Content-Type": "application/json", **headers},
+                        )
+                        response = conn.getresponse()
+                        return response.status, response.read()
+                    finally:
+                        conn.close()
+
+                auth = {"Authorization": "Bearer " + secret}
+                self.assertEqual(post("unlock", {"sitl": True})[0], 401)
+                self.assertEqual(
+                    post(
+                        "unlock",
+                        {"sitl": True},
+                        Origin="https://assmrn.github.io",
+                        **auth,
+                    )[0],
+                    403,
+                )
+                for _ in range(20):
+                    code, data = post("unlock", {"sitl": True}, **auth)
+                    if code != 409:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(code, 200)
+                self.assertEqual(post("arm", {}, **auth)[0], 403)
+                self.assertFalse(sent)
+                auth["X-Mare-Lease"] = json.loads(data)["lease"]
+                code, data = post("arm", {}, **auth)
+                self.assertEqual(code, 200, data)
+                self.assertIs(json.loads(data)["confirmed"], True)
+                self.assertEqual(sent, [400])
+                self.assertEqual(post("lock", {}, **auth)[0], 200)
+                self.assertEqual(post("arm", {}, **auth)[0], 403)
+            finally:
+                stopped.set()
+                if worker:
+                    worker.join(2)
+                child.terminate()
+                child.wait(5)
+
+    def test_local_and_paired(self):
+        archive = self.archive()
         with (
             TemporaryDirectory() as state,
             subprocess.Popen(
@@ -221,7 +339,7 @@ class Bridge(unittest.TestCase):
                     src.settimeout(2)
                     seen = []
                     px = tx()
-                    for _ in range(24):
+                    for _ in range(40):
                         raw, addr = src.recvfrom(2048)
                         msg = mav.MAVLink(None).parse_char(raw)
                         self.assertIn(

@@ -37,6 +37,8 @@ test("Expiry drops fields and does not restore demo readings on error", async (t
     assert.equal(usePx4.getState().state, "connected");
     await sleep(190);
     assert.equal(usePx4.getState().state, "lost");
+    assert.match(usePx4.getState().reason, /Browser telemetry expired/);
+    assert.equal(usePx4.getState().control, undefined);
     assert.equal(usePx4.getState().vehicle, null);
     assert.deepEqual(usePx4.getState().history, []);
     globalThis.fetch.mock.mockImplementation(
@@ -227,4 +229,17 @@ test("No simulated operator identity or placeholder API in shell", () => {
   );
   assert.match(shell, /Replay/);
   assert.doesNotMatch(shell, /CopilotWidget|RequireAuth/);
+});
+
+test("Reject invalid rule evidence before rendering it", () => {
+  const v = sample.vehicle;
+  assert.throws(() =>
+    readLink({
+      ...sample,
+      vehicle: {
+        ...v,
+        assessment: { ...v.assessment, evidence: { charge: { value: 99 } } },
+      },
+    }),
+  );
 });

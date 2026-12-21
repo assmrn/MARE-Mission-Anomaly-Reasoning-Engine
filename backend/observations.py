@@ -16,6 +16,7 @@ class Observations:
 
     def reset_plan(self):
         self.reached = None
+        self.reached_at = None
         self.current = None
         self.nav = None
 
@@ -73,6 +74,7 @@ class Observations:
             self.current = (now, m.seq, total if 0 < total < 65535 else None)
         elif name == "MISSION_ITEM_REACHED":
             self.reached = m.seq
+            self.reached_at = now
         elif name == "NAV_CONTROLLER_OUTPUT":
             self.nav = (now, m.wp_dist)
         elif name == "SERVO_OUTPUT_RAW" and 0 <= m.port < 256:
@@ -108,12 +110,15 @@ class Observations:
                 total = len(points)
             if seq < 65535 and (total is None or seq < total):
                 current = seq
+        reached = (
+            self.reached
+            if self.reached_at is not None and 0 <= now - self.reached_at <= 5
+            else None
+        )
         if current is not None and total:
             done = max(
                 current,
-                (self.reached + 1)
-                if self.reached is not None and self.reached <= current
-                else 0,
+                (reached + 1) if reached is not None and reached <= current else 0,
             )
             progress = round(min(100, done * 100 / total))
         if (
@@ -134,7 +139,7 @@ class Observations:
             "mission": {
                 "current": current,
                 "total": total,
-                "reached": self.reached,
+                "reached": reached,
                 "wp_dist": distance,
                 "elapsed_s": elapsed,
                 "eta_s": eta,

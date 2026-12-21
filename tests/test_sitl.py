@@ -640,6 +640,34 @@ class Flight(TestCase):
             self.assertEqual(self.call("start", {"points": POINTS})[0], 504)
             self.assertEqual(send.call_count, 1)
 
+    def test_expired_failsafe_values_and_exception_masks(self):
+        t = clock()
+        self.feed(
+            self.p.param_value_encode(b"COM_DLL_EXCEPT", 2, 9, 1, 0),
+            self.p.param_value_encode(b"COM_DL_LOSS_T", 1, 9, 1, 0),
+            at=t,
+        )
+        self.assertIn("COM_DLL_EXCEPT=2", " ".join(self.r.status(t)["warnings"]))
+        self.assertIn("COM_DL_LOSS_T=1", " ".join(self.r.status(t)["warnings"]))
+        self.r.parameter_times["COM_DLL_EXCEPT"] = t - 26
+        self.r.tick(t)
+        self.assertNotIn("COM_DLL_EXCEPT", self.r.params)
+        self.assertIn("COM_DLL_EXCEPT", " ".join(self.r.status(t)["warnings"]))
+
+    def test_reordered_heartbeat_cannot_confirm_new_state(self):
+        self.unlock()
+        t = clock()
+        watermark = self.r.rx.hb_serial
+        stale = self.hb(True).pack(self.p)
+        self.p.seq = (self.p.seq + 1) % 256
+        self.feed(self.hb(False))
+        with self.r.cv:
+            self.r.rx.ingest(stale, PEER)
+            with self.assertRaisesRegex(Refusal, "No telemetry"):
+                self.r.confirm(
+                    self.r.generation, (t - 8, watermark), "MAV_RESULT_ACCEPTED", True
+                )
+
     def test_heartbeat_lease_link_and_autonomy_timeout(self):
         self.unlock()
         with self.r.cv:

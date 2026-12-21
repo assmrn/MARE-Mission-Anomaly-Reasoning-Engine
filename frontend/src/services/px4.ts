@@ -47,6 +47,7 @@ export type Vehicle = {
     coverage: string;
     rules: Record<string, string>;
     unknown_reasons: Record<string, string>;
+    evidence?: Record<string, string>;
   };
 };
 export function canUploadMission(v: Vehicle) {
@@ -273,6 +274,7 @@ export function readLink(input: unknown) {
           ["UNKNOWN", "ALERT", "IN_RANGE"].includes(a.rules[k]),
         ) ||
         Object.keys(a.rules).length !== 5 ||
+        (a.evidence !== undefined && !strings(a.evidence)) ||
         !strings(a.unknown_reasons))
   )
     throw Error("Invalid or stale PX4 response. Use the latest MARE bridge.");

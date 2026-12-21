@@ -49,7 +49,7 @@ def verify(entries):
         {"hold", "upload"},
         {"start"},
         {"pause", "emergency-hold", "emergency-rtl", "emergency-land"},
-        {"land", "disarm"},
+        {"land", "emergency-land", "disarm"},
         set(),
     ]
     stage = 0
@@ -144,7 +144,9 @@ def verify(entries):
             raise ValueError("Missing confirmation for " + action)
         if action == "disarm" and event.get("observed_phase") != "GROUND":
             raise ValueError("Missing terminal GROUND evidence")
-        if action not in ("pause", "emergency-hold", "hold", "land"):
+        if action not in ("pause", "emergency-hold", "hold", "land") and not (
+            stage == 5 and action == "emergency-land"
+        ):
             stage += 1
     if stage != 6 or pending:
         raise ValueError("Incomplete flight in latest session")

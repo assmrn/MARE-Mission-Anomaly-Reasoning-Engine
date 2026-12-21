@@ -47,6 +47,9 @@ PARAMS = (
     "BAT_LOW_THR",
     "BAT_CRIT_THR",
     "BAT_EMERGEN_THR",
+    "COM_DL_LOSS_T",
+    "COM_DLL_EXCEPT",
+    "COM_RCL_EXCEPT",
     "SYS_AUTOSTART",
     "BAT1_N_CELLS",
 )
@@ -153,6 +156,7 @@ class Router:
         self.pending = {}
         self.last_sequence = None
         self.frame_serial = 0
+        self.fresh_hb = 0
         self.uncertain = set()
         self.parameter_times = {}
         self.replies = deque(maxlen=128)
@@ -296,6 +300,7 @@ class Router:
             self.last_sequence = seq
             self.frame_serial += 1
         if name == "HEARTBEAT":
+            self.fresh_hb = self.rx.hb_serial if forward else 0
             if not self.operation:
                 self.operation = self.rx.peer
                 self.epoch += 1
@@ -424,10 +429,13 @@ class Router:
             self.streams.clear()
             self.last_text.clear()
             self.chunks.clear()
-            self.lock("PX4 heartbeat lost. Check onboard failsafes. Control locked.")
+            gap = now - self.rx.last_hb
+            self.lock(
+                f"PX4 heartbeat lost ({gap:.2f} s gap). Check onboard failsafes. Control locked."
+            )
         if self.lease and now >= self.until:
             self.lock(
-                "Operator timeout. GCS heartbeat stopped. PX4 may still be flying."
+                f"Operator timeout ({now - self.until + LEASE:.2f} s since renewal). GCS heartbeat stopped. PX4 may still be flying."
             )
 
     def heartbeat(self, now=None):
@@ -464,7 +472,22 @@ class Router:
         if self.rx.peer:
             if now - self.rx.last_hb > 2:
                 warnings.append("Stale PX4 heartbeat")
-            for key in PARAMS[1:-2]:
+            for key in ("COM_DLL_EXCEPT", "COM_RCL_EXCEPT"):
+                mask = self.params.get(key, 0)
+                if mask:
+                    warnings.append(f"{key}={mask:g}. Verify PX4 mode exceptions.")
+            if self.params.get("COM_DL_LOSS_T", 3) < 2:
+                warnings.append(
+                    f"GCS loss timeout COM_DL_LOSS_T={self.params['COM_DL_LOSS_T']:g} s."
+                )
+            for key in (
+                "NAV_DLL_ACT",
+                "NAV_RCL_ACT",
+                "COM_LOW_BAT_ACT",
+                "BAT_LOW_THR",
+                "BAT_CRIT_THR",
+                "BAT_EMERGEN_THR",
+            ):
                 if key in self.params and self.params[key] <= 0:
                     if key == "NAV_DLL_ACT" and self.params[key] == 0:
                         warnings.append(
@@ -609,7 +632,7 @@ class Router:
             actual = (
                 bool(hb.base_mode & 128) if type(expected) is bool else flight_mode(hb)
             )
-            if self.rx.hb_serial > watermark and actual == expected:
+            if self.fresh_hb > watermark and actual == expected:
                 return {"ack": ack, "confirmed": actual}
             if clock() - start >= 7:
                 raise Refusal(

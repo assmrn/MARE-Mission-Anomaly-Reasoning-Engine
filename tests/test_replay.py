@@ -211,3 +211,18 @@ class Replay(unittest.TestCase):
         data = calibrate([rows], p)
         data["phases"]["FLIGHT"]["propulsion"]["motors"][0]["slope"] = float("nan")
         self.assertFalse(Monitor(p, data).phases)
+
+    def test_explanations_and_actuator_only_zero_delivery(self):
+        p, rows = sample("nominal")
+        p.observed.add("actuator_commands")
+        p.get("channels").append("actuator_commands")
+        m = Monitor(p, calibrate([rows], p))
+        row = replace(rows[0], actuator_commands=(0.5,) * 4, command=None, current_a=0)
+        result = m.assess(row)
+        self.assertEqual(result["rules"]["power"], "ALERT")
+        self.assertIn("0 A", result["evidence"]["power"])
+        result = m.assess(rows[1])
+        self.assertIn("Collective", result["evidence"]["propulsion"])
+        self.assertEqual(set(result["evidence"]), set(result["rules"]))
+        with self.assertRaises(ValueError):
+            replace(row, voltage_source="")

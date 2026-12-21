@@ -118,6 +118,11 @@ class FlightData(TestCase):
             old = r.observations.fields(r.rx.last_hb + 5, {}, v, None, 5)
             self.assertEqual(old["pwm"], {})
             self.assertIsNone(old["mission"]["eta_s"])
+            self.assertIsNone(
+                r.observations.fields(r.rx.last_hb + 6, {}, v, None, 6)["mission"][
+                    "reached"
+                ]
+            )
 
     def test_archive_landing_distance_and_abort(self):
         with (

@@ -52,7 +52,7 @@ def low_delivery(x, keys):
         and x.current_a is not None
         and x.current_a <= 0.1
         and (
-            ("command" in keys and x.command >= 0.25)
+            ("command" in keys and x.command is not None and x.command >= 0.25)
             or ("actuator_commands" in keys and mean(x.actuator_commands) >= 0.25)
         )
         and abs(stamp(x, "command") - stamp(x, "current")) <= MAX_PAIR_SKEW
@@ -282,6 +282,7 @@ class Monitor:
             keys.add("command")
         states = {}
         reasons = {}
+        evidence = {}
         rms = self.window.rms(x, observe=observe)
         for name, required in RULES.items():
             missing = sorted(required - keys)
@@ -291,28 +292,51 @@ class Monitor:
                 reasons[name] = "missing or stale: " + ", ".join(missing)
             elif name == "charge":
                 alarm = x.remaining_pct <= 25
+                evidence[name] = (
+                    f"{x.remaining_pct:g}% remaining. Alert at or below 25%."
+                )
             elif name in ("power", "sag") and x.power_w is None:
                 reasons[name] = "unsynchronized or different battery sources"
             elif name == "power" and low_delivery(x, keys):
                 alarm = True
+                evidence[name] = (
+                    f"{x.current_a:g} A at ≥25% demand. Check current sensing and delivery."
+                )
             elif name == "sag" and low_delivery(x, keys):
                 reasons[name] = "current implausible under demand"
             elif not model:
                 reasons[name] = "no baseline for this phase"
             elif name == "power":
                 alarm = x.power_w > model["upper"]
+                evidence[name] = (
+                    f"{x.power_w:.2f} W against {model['upper']:.2f} W upper limit."
+                )
             elif name == "sag":
                 error = residual(model, x.current_a, x.voltage_v)
                 if error is not None:
                     alarm = error < -model["residual_limit"]
+                    evidence[name] = (
+                        f"Voltage residual {error:+.3f} V. Lower limit −{model['residual_limit']:.3f} V."
+                    )
             elif name == "vibration" and numeric(rms):
                 alarm = rms > model["upper"]
+                evidence[name] = (
+                    f"Trailing RMS {rms:.4f} m/s² against {model['upper']:.4f} m/s² upper limit."
+                )
             elif name == "propulsion" and command and model.get("basis") == command[0]:
                 errors = [
                     residual(m, command[1][i], x.rpm[i])
                     for i, m in enumerate(model["motors"])
                 ]
                 if all(e is not None for e in errors):
+                    evidence[name] = (
+                        command[0].title()
+                        + " demand. RPM residuals and limits in index order "
+                        + ", ".join(
+                            f"{e:+.0f} (±{m['residual_limit']:.0f})"
+                            for e, m in zip(errors, model["motors"], strict=True)
+                        )
+                    )
                     alarm = any(
                         abs(e) > m["residual_limit"]
                         for e, m in zip(errors, model["motors"])
@@ -333,6 +357,7 @@ class Monitor:
                 if limits
                 else WARNING
             ),
+            "evidence": evidence,
             "propulsion_basis": command[0] if command else None,
             "coverage": f"{active}/{len(RULES)}",
             "rules": states,

@@ -142,6 +142,7 @@ function Rules() {
               </div>
               <p className="text-[11px] text-muted-foreground mt-1">
                 {a?.unknown_reasons[k] ??
+                  a?.evidence?.[k] ??
                   (k === "charge" && a
                     ? "Advisory limit at 25% remaining."
                     : "")}
