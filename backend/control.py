@@ -151,6 +151,10 @@ class Router:
         self.uploaded = None
         self.operation = None
         self.pending = {}
+        self.last_sequence=None
+        self.frame_serial=0
+        self.uncertain=set()
+        self.parameter_times={}
         self.replies = deque(maxlen=128)
         self.epoch = 0
         self.params = {}
@@ -273,6 +277,13 @@ class Router:
 
     def observe(self, m, now):
         name = m.get_type()
+        # Only accept forward sequence progress from the selected autopilot.
+        # A MAVLink ACK carries no client transaction ID.
+        seq=m.get_seq()
+        forward=self.last_sequence is None or 0<(seq-self.last_sequence)%256<128
+        if forward:
+            self.last_sequence=seq
+            self.frame_serial+=1
         if name == "HEARTBEAT":
             if not self.operation:
                 self.operation = self.rx.peer
@@ -315,6 +326,7 @@ class Router:
                     "<" + "BbHhIi"[m.param_type - 1], struct.pack("<f", value)
                 )[0]
             self.params[m.param_id] = value
+            self.parameter_times[m.param_id]=now
         elif name == "MISSION_CURRENT":
             self.last_mission = now
             self.mission_total = getattr(m, "total", 0)
@@ -331,8 +343,13 @@ class Router:
             ):
                 return
             if name == "COMMAND_ACK":
-                if m.command in self.pending:
-                    self.pending[m.command].append(m.result)
+                pending=self.pending.get(m.command)
+                if pending and forward:
+                    generation,epoch,watermark,queue=pending
+                    if (epoch==self.epoch and self.frame_serial>watermark and
+                        (generation is None or (generation==self.generation and
+                         (m.target_system,m.target_component)==(GCS,COMPONENT)))):
+                        queue.append(m.result)
             elif (
                 self.transfer
                 and m.target_system == GCS
@@ -370,6 +387,10 @@ class Router:
         self.cv.notify_all()
 
     def tick(self, now):
+        for key,stamp in tuple(self.parameter_times.items()):
+            if now-stamp>25:
+                self.params.pop(key,None)
+                del self.parameter_times[key]
         self.rx.expire(now)
         if not self.rx.peer and self.operation:
             self.epoch += 1
@@ -377,6 +398,9 @@ class Router:
                 self.mission_total
             ) = None
             self.params.clear()
+            self.parameter_times.clear()
+            self.last_sequence=None
+            self.uncertain.clear()
             self.streams.clear()
             self.last_text.clear()
             self.chunks.clear()
@@ -489,7 +513,13 @@ class Router:
             "Command awaiting previous ACK",
             409,
         )
-        queue = self.pending[cmd] = deque(maxlen=16)
+        ambiguous=cmd in self.uncertain or cmd in self.pending
+        require(not ambiguous or gen is None or self.active in EMERGENCY,
+                "Prior ACK unresolved. Verify PX4 and reconnect before reusing command.",409)
+        queue=deque(maxlen=16)
+        transaction=self.pending[cmd]=(gen,self.epoch,self.frame_serial,queue)
+        watermark=self.rx.hb_serial
+        terminal=False
         start = clock()
         try:
             self.tx.command_long_send(
@@ -503,6 +533,9 @@ class Router:
                     result = label("MAV_RESULT", value)
                     if value == mav.MAV_RESULT_IN_PROGRESS:
                         continue
+                    terminal=True
+                    if ambiguous and gen is not None:
+                        raise Refusal("Override sent. Ambiguous ACK after preemption. Verify PX4 independently.",409,"AMBIGUOUS")
                     if value != mav.MAV_RESULT_ACCEPTED:
                         if gen is not None:
                             end = clock() + 0.45
@@ -524,7 +557,7 @@ class Router:
                             409,
                             result,
                         )
-                    return start, result
+                    return (start,watermark), result
                 if clock() >= deadline:
                     raise Refusal(
                         f"{label('MAV_CMD', cmd)} ({cmd}) COMMAND_ACK timeout. Outcome unknown. Check PX4 before retrying.",
@@ -533,17 +566,20 @@ class Router:
                     )
                 self.cv.wait(max(0, deadline - clock()))
         finally:
-            if self.pending.get(cmd) is queue:
+            if not terminal and gen is not None and transaction[1]==self.epoch:
+                self.uncertain.add(cmd)
+            if self.pending.get(cmd) is transaction:
                 del self.pending[cmd]
 
-    def confirm(self, gen, start, ack, expected):
+    def confirm(self, gen, sent, ack, expected):
+        start,watermark=sent
         while True:
             self.check(gen)
-            t, hb = self.rx.frames["HEARTBEAT"]
+            _, hb = self.rx.frames["HEARTBEAT"]
             actual = (
                 bool(hb.base_mode & 128) if type(expected) is bool else flight_mode(hb)
             )
-            if t > start and actual == expected:
+            if self.rx.hb_serial>watermark and actual == expected:
                 return dict(ack=ack, confirmed=actual)
             if clock() - start >= 7:
                 raise Refusal(
@@ -643,15 +679,18 @@ class Router:
         for seq in range(-1, len(points)):
             self.check(gen)
             self.expected_seq = seq
-            if seq < 0:
-                self.tx.mission_request_list_send(sid, AUTOPILOT, MISSION)
-            else:
-                self.tx.mission_request_int_send(sid, AUTOPILOT, seq, MISSION)
-            self.cv.wait_for(
-                lambda: self.replies or gen != self.generation,
-                min(2, max(0, end - clock())),
-            )
-            self.check(gen)
+            self.transfer="read-count" if seq<0 else "read-item"
+            for _ in range(3):
+                self.check(gen)
+                if clock()>=end:break
+                if seq<0:
+                    self.tx.mission_request_list_send(sid,AUTOPILOT,MISSION)
+                else:
+                    self.tx.mission_request_int_send(sid,AUTOPILOT,seq,MISSION)
+                self.cv.wait_for(lambda:self.replies or gen!=self.generation,
+                                 min(1,max(0,end-clock())))
+                self.check(gen)
+                if self.replies:break
             require(
                 self.replies, "Mission readback timed out. Re-upload to verify.", 504
             )
