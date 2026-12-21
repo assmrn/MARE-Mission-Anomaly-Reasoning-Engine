@@ -22,7 +22,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { askCopilot, local, localRead, localUrl, usePx4 } from "@/services/px4";
-import { duration } from "@/components/px4-telemetry";
+import { duration } from "@/lib/utils";
 
 type Conditions = {
   time: string;
@@ -130,7 +130,7 @@ function Weather() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Badge
             variant={
-              data.badge === "No-Fly"
+              data.badge === "High weather risk"
                 ? "destructive"
                 : data.badge === "Caution"
                   ? "warning"
@@ -145,8 +145,8 @@ function Weather() {
         </div>
         <p className="mt-3 text-xs text-muted-foreground">
           Simulation thresholds only. Caution at 7 m/s wind or gusts, rain or
-          low-visibility weather codes. No-Fly at 12 m/s, 1 mm precipitation or
-          thunderstorms. This does not authorize flight.
+          low-visibility weather codes. High weather risk at 12 m/s, 1 mm
+          precipitation or thunderstorms. This does not authorize flight.
         </p>
       </Panel>
       <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -332,9 +332,9 @@ function Copilot() {
           </Button>
         </form>
         <p className="mt-3 text-xs text-muted-foreground">
-          Uses local rules unless Gemini is configured on the bridge. With
-          Gemini enabled, your question and selected telemetry and log context
-          go to Google.
+          The bridge renders all measurements and rules. Gemini can select a
+          topic. With Gemini enabled, your question and selected telemetry and
+          log context go to Google.
         </p>
       </Panel>
     </div>

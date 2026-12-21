@@ -1,5 +1,5 @@
 import { Monitor, Moon, Sun } from "lucide-react";
-import { useTheme } from "@/lib/theme-provider";
+import { useTheme } from "@/lib/theme";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -27,7 +27,11 @@ export function ThemeSwitcher() {
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
         {OPTIONS.map(({ value, label, icon: Icon }) => (
-          <DropdownMenuItem key={value} onSelect={() => setTheme(value)} className={theme === value ? "bg-accent" : ""}>
+          <DropdownMenuItem
+            key={value}
+            onSelect={() => setTheme(value)}
+            className={theme === value ? "bg-accent" : ""}
+          >
             <Icon className="size-4" />
             {label}
           </DropdownMenuItem>

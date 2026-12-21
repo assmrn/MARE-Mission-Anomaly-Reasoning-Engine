@@ -3,15 +3,19 @@
 import json
 import os
 import socket
+import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
-from mare.diagnosis import Monitor, calibrate
+from mare.diagnosis import BASELINE_VERSION, Monitor, calibrate
 from mare.schema import CHANNELS
 
+from .archive import Archive
+from .camera import Cameras
 from .control import (
+    COMPONENT,
+    GCS,
     PARAMS,
     STREAMS,
     Refusal,
@@ -19,14 +23,10 @@ from .control import (
     clock,
     mav,
     require,
-    GCS,
-    COMPONENT,
 )
-from .camera import Cameras
-from .copilot import answer, context
-from .weather import Weather, coordinates
-from .archive import Archive
+from .copilot import answer, context, local
 from .observations import Observations
+from .weather import Weather, coordinates
 
 
 class Runtime(Router):
@@ -35,9 +35,10 @@ class Runtime(Router):
         self.stop = threading.Event()
         self.record = None
         self.profile = None
+        self.load_job = self.loading = self.saving = None
         self.loaded = None
         self.workers = []
-        self.archive_worker = None
+        self.archive_pending = None
         self.observations = Observations()
         self.rx.on_extra = lambda seq, stamp: self.observations.track(seq, stamp)
         self.archive = Archive(self.state, self.log)
@@ -72,10 +73,21 @@ class Runtime(Router):
             return 429, {"detail": "Another explanation is being generated."}
         try:
             forecast = self.forecast()
+            started = clock()
+            epoch = self.epoch
             snapshot = self.snapshot()
-            response = answer(p["question"], context(snapshot, forecast))
-            if not self.snapshot()["vehicle"]:
+            ctx = context(snapshot, forecast)
+            if not ctx:
+                return 409, {"detail": "Live context unavailable. Check the link."}
+            response = answer(p["question"], ctx)
+            fresh = self.snapshot()
+            if not fresh["vehicle"] or self.epoch != epoch:
                 return 409, {"detail": "Live context lost. Check the link."}
+            if coordinates(snapshot["vehicle"]) != coordinates(fresh["vehicle"]):
+                forecast = {}
+            current = context(fresh, forecast)
+            if clock() - started > 5 or current != ctx:
+                response = local(current)
             return 200, response
         finally:
             self.chat_limit.release()
@@ -103,6 +115,8 @@ class Runtime(Router):
             now = clock()
             if now - self.last_alerts.get(text, -100) > 10:
                 self.archive.active["anomalies"] += 1
+                if len(self.last_alerts) >= 256:
+                    self.last_alerts.pop(next(iter(self.last_alerts)))
                 self.last_alerts[text] = now
 
     def update_flight(self, now, force=False):
@@ -140,10 +154,10 @@ class Runtime(Router):
         result = super().execute(gen, action, p, v)
         if action == "upload":
             self.observations.reset_plan()
-        if action in ("abort", "kill"):
-            self.archive.finish(
-                "Aborted" if action == "abort" else "Force-disarmed", clock()
-            )
+        if action == "abort" and self.archive.active:
+            self.archive.active["mission_aborted"] = True
+        if action == "kill":
+            self.archive.finish("Force-disarmed", clock())
         return result
 
     def start(self):
@@ -155,10 +169,14 @@ class Runtime(Router):
         except OSError:
             self.sock.close()
             raise
-        self.audit_worker = ThreadPoolExecutor(1, thread_name_prefix="mare-audit")
-        self.archive_worker = ThreadPoolExecutor(1, thread_name_prefix="mare-archive")
         self.archive.defer = self.defer_archive
-        for task in [self.receive, self.send_heartbeats, self.discover]:
+        for task in [
+            self.receive,
+            self.send_heartbeats,
+            self.discover,
+            self.load_worker,
+            self.store_archive,
+        ]:
             thread = threading.Thread(
                 target=task, daemon=True, name="mare-" + task.__name__
             )
@@ -166,14 +184,23 @@ class Runtime(Router):
             thread.start()
 
     def defer_archive(self, records):
-        def save():
+        # A newer bounded snapshot includes all retained rows of the older one.
+        with self.cv:
+            self.archive_pending = records
+            self.cv.notify_all()
+
+    def store_archive(self):
+        while True:
+            with self.cv:
+                self.cv.wait_for(lambda: self.archive_pending or self.stop.is_set())
+                records, self.archive_pending = self.archive_pending, None
+                if not records:
+                    return
             try:
                 self.archive.persist(records)
             except (OSError, ValueError):
                 with self.cv:
                     self.log("Failed to persist flight archive. Check storage.", 3)
-
-        self.archive_worker.submit(save)
 
     def send_heartbeats(self):
         # Do not wait on the telemetry condition, HTTP pools or disk. The
@@ -199,9 +226,6 @@ class Runtime(Router):
             self.sock.close()
         for thread in self.workers:
             thread.join(2)
-        for worker in (self.archive_worker, self.audit_worker):
-            if worker:
-                worker.shutdown(wait=True)
         self.camera.close()
 
     def receive(self):
@@ -209,7 +233,7 @@ class Runtime(Router):
             packet = None
             try:
                 packet = self.sock.recvfrom(65535)
-            except socket.timeout:
+            except TimeoutError:
                 pass
             except OSError:
                 if self.stop.is_set():
@@ -252,7 +276,9 @@ class Runtime(Router):
                             status = e.ack or str(e)
                             if status == "TIMEOUT":
                                 # All stream requests share MAV_CMD 511. Drain late replies.
-                                self.cv.wait_for(lambda: epoch != self.epoch, 0.4)
+                                self.cv.wait_for(
+                                    lambda epoch=epoch: epoch != self.epoch, 0.4
+                                )
                         if epoch == self.epoch:
                             self.streams[msg] = status
                             self.log(f"SET_MESSAGE_INTERVAL {msg}: {status}")
@@ -260,7 +286,10 @@ class Runtime(Router):
                         self.rx.peer and epoch == self.epoch and not self.stop.is_set()
                     ):
                         self.cv.wait_for(
-                            lambda: self.stop.is_set() or self.epoch != epoch, 10
+                            lambda epoch=epoch: (
+                                self.stop.is_set() or self.epoch != epoch
+                            ),
+                            10,
                         )
                         if (
                             self.rx.peer
@@ -275,13 +304,16 @@ class Runtime(Router):
         for key in PARAMS:
             self.tx.param_request_read_send(self.rx.sid, 1, key.encode(), -1)
 
-    def load(self):
+    def activate(self):
         rx = self.rx
         frame = rx.frames["HEARTBEAT"][1].type
         airframe = int(self.params.get("SYS_AUTOSTART", 0))
-        identity = dict(
-            system=rx.sid, udp=rx.port, vehicle_type=frame, airframe=airframe
-        )
+        identity = {
+            "system": rx.sid,
+            "udp": rx.port,
+            "vehicle_type": frame,
+            "airframe": airframe,
+        }
         if identity == self.loaded:
             return
         self.record = None
@@ -298,46 +330,59 @@ class Runtime(Router):
         )
         rx.monitor = Monitor(self.profile)
         rx.hover = False
-        if self.file.exists():
-            try:
-                data = json.loads(self.file.read_text(encoding="utf8"))
-                require(
-                    data["vehicle"] == identity and isinstance(data["phases"], dict)
-                )
-                for phase, models in data["phases"].items():
-                    require(phase in ("HOVER", "FLIGHT") and isinstance(models, dict))
-                    for key, model in models.items():
-                        require(
-                            key in ("power", "sag", "vibration") and model["n"] >= 10
-                        )
-                        fields = (
-                            ["upper"]
-                            if key != "sag"
-                            else [
-                                "minimum",
-                                "maximum",
-                                "slope",
-                                "intercept",
-                                "residual_limit",
-                            ]
-                        )
-                        require(
-                            all(
-                                type(model[k]) in (int, float)
-                                and -1e12 < model[k] < 1e12
-                                for k in fields
-                            )
-                        )
-                rx.monitor = Monitor(self.profile, data)
-                rx.hover = "HOVER" in rx.monitor.phases
-            except (ValueError, KeyError, TypeError, OSError, Refusal):
-                self.log("Baseline unreadable. Recalibrate this SITL profile.", 4)
+        self.loading = self.profile
+        self.load_job = (self.profile, self.file)
+        if self.workers:
+            self.cv.notify_all()
+        else:
+            self.loading = None
+
+    def load_worker(self):
+        while not self.stop.is_set():
+            with self.cv:
+                self.cv.wait_for(lambda: self.load_job or self.stop.is_set())
+                if self.stop.is_set():
+                    return
+                job, self.load_job = self.load_job, None
+            self.read_baseline(*job)
+
+    def load(self):
+        """Synchronous initialization for an offline receiver."""
+        with self.cv:
+            self.activate()
+            job, self.load_job = self.load_job, None
+        if job:
+            self.read_baseline(*job)
+
+    def read_baseline(self, profile, path):
+        problem = False
+        monitor = Monitor(profile)
+        try:
+            monitor = Monitor(profile, json.loads(path.read_text(encoding="utf8")))
+            if not monitor.phases or not set(monitor.phases) <= {"FLIGHT", "HOVER"}:
+                problem = True
+        except FileNotFoundError:
+            pass
+        except (ValueError, TypeError, OSError, RecursionError):
+            problem = True
+        with self.cv:
+            if profile is self.profile and self.loaded and not self.stop.is_set():
+                self.loading = None
+                if problem:
+                    self.log(
+                        "Baseline unreadable or obsolete. Recalibrate this SITL profile.",
+                        4,
+                    )
+                else:
+                    self.rx.monitor = monitor
+                    self.rx.hover = "HOVER" in monitor.phases
+                self.cv.notify_all()
 
     def sample(self, now):
         if not self.rx.peer:
             self.loaded = self.record = None
             return
-        self.load()
+        self.activate()
         if not self.record:
             return
         r = self.record
@@ -359,69 +404,40 @@ class Runtime(Router):
             return
         cache.put(now, phase=phase)
         x = cache.snapshot(now)
-        vt = cache.values.get("vibration_m_s2", (-10, None))[0]
-        ct = next(
-            (
-                t
-                for key in ("BATTERY_STATUS", "SYS_STATUS")
-                for t, b in [cache.batteries.get(key, (-10, {}))]
-                if now - t <= 1.5 and b.get("current_a") is not None
-            ),
-            -10,
-        )
-        # Separate cadences. A GET, another sensor or a timeout cannot duplicate samples.
-        if vt > r["vibration"] and x.vibration_m_s2 is not None:
-            r["vibration"] = vt
+        if self.saving is r:
+            return
+        if x.vibration_m_s2 is not None and x.vibration_time_s > r["vibration"]:
+            r["vibration"] = x.vibration_time_s
             r["v"].append(x)
-        if ct > r["current"] and x.voltage_v is not None and x.current_a is not None:
-            r["current"] = ct
+        if (
+            x.power_w is not None
+            and min(x.current_time_s, x.voltage_time_s) > r["current"]
+        ):
+            r["current"] = min(x.current_time_s, x.voltage_time_s)
             r["p"].append(x)
+        if x.rpm and x.command is not None and x.rpm_time_s > r["rpm"]:
+            r["rpm"] = x.rpm_time_s
+            r["m"].append(x)
         r["last"] = now
 
     def calibration(self, p):
-        with self.cv:
-            try:
+        try:
+            if p == {"action": "save"}:
+                return self.save_baseline()
+            with self.cv:
                 now = clock()
                 self.tick(now)
                 require(self.rx.peer and isinstance(p, dict), "Need live PX4", 409)
                 self.sample(now)
+                require(
+                    not self.saving and not self.loading,
+                    "Calibration storage busy. Retry shortly.",
+                    409,
+                )
                 if p == {"action": "cancel"}:
                     self.record = None
                     self.rx.hover = "HOVER" in self.rx.monitor.phases
-                    return 200, dict(message="Recording discarded")
-                if p == {"action": "save"}:
-                    require(self.record, "No active recording", 409)
-                    r = self.record
-                    phase = r["phase"]
-                    changes = {}
-                    for rows, names in [
-                        (r["v"], ("vibration",)),
-                        (r["p"], ("power", "sag")),
-                    ]:
-                        try:
-                            models = calibrate([rows], self.profile)["phases"][phase]
-                            changes.update({k: models[k] for k in names if k in models})
-                        except ValueError:
-                            continue
-                    require(
-                        changes,
-                        "Need at least 11 fresh nominal readings. Keep recording.",
-                        409,
-                    )
-                    phases = {**self.rx.monitor.phases, phase: changes}
-                    data = dict(vehicle=self.loaded, phases=phases)
-                    self.state.mkdir(parents=True, exist_ok=True)
-                    temp = self.file.with_suffix(".tmp")
-                    temp.write_text(
-                        json.dumps(data, allow_nan=False, indent=2), encoding="utf8"
-                    )
-                    os.replace(temp, self.file)
-                    self.rx.monitor = Monitor(self.profile, data)
-                    self.record = None
-                    self.rx.hover = "HOVER" in phases
-                    text = phase + " saved: " + ", ".join(changes)
-                    self.log(text)
-                    return 200, dict(message=text)
+                    return 200, {"message": "Recording discarded"}
                 require(
                     p
                     in (
@@ -439,22 +455,105 @@ class Runtime(Router):
                     raise Refusal(
                         "Need stable armed flight. Hover requires speed below 0.5 m/s."
                     )
-                self.record = dict(
-                    start=now,
-                    phase=p["phase"],
-                    last=0,
-                    vibration=now,
-                    current=now,
-                    v=[],
-                    p=[],
+                self.record = {
+                    "start": now,
+                    "phase": p["phase"],
+                    "last": 0,
+                    "vibration": now,
+                    "current": now,
+                    "rpm": now,
+                    "m": [],
+                    "v": [],
+                    "p": [],
+                }
+                return 200, {"message": "Recording nominal " + p["phase"]}
+        except Refusal as e:
+            return e.status, {"detail": str(e)}
+        except (OSError, ValueError):
+            return 503, {"detail": "Could not save baseline. Check state directory."}
+
+    def save_baseline(self):
+        with self.cv:
+            now = clock()
+            self.tick(now)
+            self.sample(now)
+            require(
+                self.record and not self.saving and not self.loading,
+                "No available recording",
+                409,
+            )
+            r = self.record
+            epoch, profile, path = self.epoch, self.profile, self.file
+            phase = r["phase"]
+            phases = dict(self.rx.monitor.phases)
+            batches = [
+                (tuple(r[key]), names)
+                for key, names in (
+                    ("v", ("vibration",)),
+                    ("p", ("power", "sag")),
+                    ("m", ("propulsion",)),
                 )
-                return 200, dict(message="Recording nominal " + p["phase"])
-            except Refusal as e:
-                return e.status, dict(detail=str(e))
-            except OSError:
-                return 503, dict(
-                    detail="Could not save baseline. Check state directory."
-                )
+            ]
+            self.saving = r
+
+        def check_recording():
+            require(
+                self.epoch == epoch
+                and self.profile is profile
+                and self.record is r
+                and self.rx.peer
+                and not self.stop.is_set(),
+                "Flight changed during save. Baseline not activated.",
+                409,
+            )
+
+        temp = None
+        try:
+            changes = {}
+            for rows, names in batches:
+                try:
+                    models = calibrate([rows], profile)["phases"][phase]
+                except ValueError:
+                    continue
+                changes.update({k: models[k] for k in names if k in models})
+            require(
+                changes,
+                "Need fresh, distinct nominal measurements spanning at least 1.5 seconds.",
+                409,
+            )
+            phases[phase] = {**phases.get(phase, {}), **changes}
+            data = {
+                "version": BASELINE_VERSION,
+                "vehicle": profile.identity(),
+                "phases": phases,
+            }
+            monitor = Monitor(profile, data)
+            require(monitor.phases, "Invalid fitted baseline", 409)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                "w", dir=path.parent, delete=False, encoding="utf8"
+            ) as f:
+                temp = Path(f.name)
+                json.dump(data, f, allow_nan=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            with self.cv:
+                check_recording()
+            os.replace(temp, path)
+            temp = None
+            with self.cv:
+                check_recording()
+                self.rx.monitor = monitor
+                self.record = None
+                self.rx.hover = "HOVER" in phases
+                text = phase + " saved: " + ", ".join(changes)
+                self.log(text)
+                return 200, {"message": text}
+        finally:
+            with self.cv:
+                self.saving = None
+            if temp:
+                temp.unlink(missing_ok=True)
 
     def snapshot(self):
         with self.cv:
@@ -472,6 +571,13 @@ class Runtime(Router):
                 )
             data["control"] = self.status(now)
             data["recording"] = (
-                dict(phase=r["phase"], v=len(r["v"]), p=len(r["p"])) if r else None
+                {
+                    "phase": r["phase"],
+                    "v": len(r["v"]),
+                    "p": len(r["p"]),
+                    "m": len(r["m"]),
+                }
+                if r
+                else None
             )
             return data

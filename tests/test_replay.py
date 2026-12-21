@@ -1,5 +1,6 @@
 import struct
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -127,3 +128,101 @@ class Replay(unittest.TestCase):
         self.assertEqual(result["rules"]["propulsion"], "UNKNOWN")
         self.assertIn("rpm", result["unknown_reasons"]["propulsion"])
         self.assertNotEqual(result["coverage"], "5/5")
+
+    def test_pair_provenance_skew_and_demand_plausibility(self):
+        profile, rows = sample("nominal")
+        monitor = Monitor(profile, calibrate([rows], profile))
+        for x in (
+            replace(rows[10], current_time_s=1.74),
+            replace(rows[10], current_source="other"),
+        ):
+            self.assertIsNone(x.power_w)
+            rules = monitor.assess(x)["rules"]
+            self.assertEqual((rules["power"], rules["sag"]), ("UNKNOWN", "UNKNOWN"))
+        self.assertIsNotNone(replace(rows[10], current_time_s=1.75).power_w)
+        for value in (0, 0.05):
+            self.assertEqual(
+                monitor.assess(replace(rows[10], current_a=value))["rules"]["power"],
+                "ALERT",
+            )
+            self.assertNotEqual(
+                monitor.assess(replace(rows[10], command=0, current_a=value))["rules"][
+                    "power"
+                ],
+                "ALERT",
+            )
+
+    def test_legacy_mixed_units_and_duplicate_or_short_evidence(self):
+        p, rows = sample("nominal")
+        data = calibrate([rows], p)
+        data.pop("version")
+        self.assertEqual(Monitor(p, data).phases, {})
+        for flight in (
+            [rows[0]] * 15,
+            list(reversed(rows)),
+            [replace(x, time_s=i / 100) for i, x in enumerate(rows)],
+            [
+                replace(
+                    x,
+                    voltage_time_s=0,
+                    current_time_s=0,
+                    rpm_time_s=0,
+                    vibration_time_s=0,
+                )
+                for x in rows
+            ],
+        ):
+            with self.assertRaises(ValueError):
+                calibrate([flight], p)
+
+    def test_motor_command_basis_is_not_interchangeable(self):
+        p, rows = sample("nominal")
+        p.observed.add("actuator_commands")
+        p.get("channels").append("actuator_commands")
+        rows = [
+            replace(
+                x,
+                actuator_commands=tuple(x.command * (1 - i * 0.05) for i in range(4)),
+                command=None,
+            )
+            for x in rows
+        ]
+        m = Monitor(p, calibrate([rows], p))
+        self.assertEqual(m.assess(rows[0])["rules"]["propulsion"], "IN_RANGE")
+        self.assertEqual(
+            m.assess(replace(rows[0], actuator_commands=None, command=0.4))["rules"][
+                "propulsion"
+            ],
+            "UNKNOWN",
+        )
+        self.assertEqual(
+            m.assess(
+                replace(
+                    rows[0], actuator_commands=(0.51, *rows[0].actuator_commands[1:])
+                )
+            )["rules"]["propulsion"],
+            "ALERT",
+        )
+        with self.assertRaises(ValueError):
+            replace(rows[0], actuator_commands=(float("nan"),))
+
+    def test_corrupted_fit_abstains(self):
+        p, rows = sample("nominal")
+        data = calibrate([rows], p)
+        data["phases"]["FLIGHT"]["propulsion"]["motors"][0]["slope"] = float("nan")
+        self.assertFalse(Monitor(p, data).phases)
+
+    def test_explanations_and_actuator_only_zero_delivery(self):
+        p, rows = sample("nominal")
+        p.observed.add("actuator_commands")
+        p.get("channels").append("actuator_commands")
+        m = Monitor(p, calibrate([rows], p))
+        row = replace(rows[0], actuator_commands=(0.5,) * 4, command=None, current_a=0)
+        result = m.assess(row)
+        self.assertEqual(result["rules"]["power"], "ALERT")
+        self.assertIn("0 A", result["evidence"]["power"])
+        result = m.assess(rows[1])
+        self.assertIn("Collective", result["evidence"]["propulsion"])
+        self.assertEqual(set(result["evidence"]), set(result["rules"]))
+        with self.assertRaises(ValueError):
+            replace(row, voltage_source="")

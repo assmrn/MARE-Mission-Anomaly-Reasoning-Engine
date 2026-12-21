@@ -35,6 +35,9 @@ export type Vehicle = {
     rpm?: (number | null)[] | null;
     voltage_v: number | null;
     current_a: number | null;
+    power_w?: number | null;
+    coning_rad2?: number | null;
+    gyro_vibration_rad_s?: number | null;
     remaining_pct: number | null;
     vibration_m_s2: number | null;
     command: number | null;
@@ -44,6 +47,7 @@ export type Vehicle = {
     coverage: string;
     rules: Record<string, string>;
     unknown_reasons: Record<string, string>;
+    evidence?: Record<string, string>;
   };
 };
 export function canUploadMission(v: Vehicle) {
@@ -75,7 +79,7 @@ type Control = {
 };
 type Extra = {
   control?: Control;
-  recording?: { phase: string; v: number; p: number } | null;
+  recording?: { phase: string; v: number; p: number; m?: number } | null;
 };
 type Sample = {
   t: number;
@@ -129,6 +133,89 @@ const strings = (x: unknown) =>
   !Array.isArray(x) &&
   Object.values(x).every((s) => typeof s === "string");
 
+function validControl(c: Control) {
+  return (
+    c &&
+    typeof c.enabled === "boolean" &&
+    typeof c.unlocked === "boolean" &&
+    (!c.unlocked || c.enabled) &&
+    (c.active === null || typeof c.active === "string") &&
+    !!c.params &&
+    !Array.isArray(c.params) &&
+    typeof c.params === "object" &&
+    Object.values(c.params).every((n) => valid(n)) &&
+    Array.isArray(c.warnings) &&
+    c.warnings.every((s) => typeof s === "string") &&
+    Array.isArray(c.events) &&
+    c.events.length <= 120 &&
+    c.events.every(
+      (e) =>
+        e &&
+        Number.isInteger(e.id) &&
+        typeof e.text === "string" &&
+        typeof e.source === "string" &&
+        typeof e.at === "string" &&
+        valid(e.severity, 0, 7),
+    ) &&
+    (c.uploaded === null ||
+      (Array.isArray(c.uploaded) &&
+        c.uploaded.length >= 2 &&
+        c.uploaded.length <= 40 &&
+        c.uploaded.every(
+          (p) =>
+            p &&
+            valid(p.lat, -90, 90) &&
+            valid(p.lng, -180, 180) &&
+            valid(p.alt, 2, 30) &&
+            ["origin", "destination", "waypoint"].includes(p.kind),
+        ))) &&
+    (c.gcs_tx === undefined ||
+      (c.gcs_tx &&
+        valid(c.gcs_tx.count, 0) &&
+        optional(c.gcs_tx.age_ms, 0) &&
+        optional(c.gcs_tx.max_gap_ms, 0)))
+  );
+}
+function extended(v: Vehicle) {
+  const t = v.telemetry;
+  return (
+    [
+      v.hdop,
+      v.cells,
+      v.rtt_ms,
+      t.coning_rad2,
+      t.gyro_vibration_rad_s,
+      t.power_w,
+    ].every((n) => n == null || valid(n, 0)) &&
+    (v.cells == null || (Number.isInteger(v.cells) && valid(v.cells, 1, 32))) &&
+    (v.loss_pct == null || valid(v.loss_pct, 0, 100)) &&
+    (v.mission === undefined ||
+      (v.mission &&
+        typeof v.mission === "object" &&
+        !Array.isArray(v.mission) &&
+        Object.values(v.mission).every((n) => optional(n, 0)) &&
+        optional(v.mission.progress, 0, 100))) &&
+    (t.rpm == null ||
+      (Array.isArray(t.rpm) &&
+        t.rpm.length > 0 &&
+        t.rpm.length <= 32 &&
+        t.rpm.every((n) => optional(n, 0)))) &&
+    (v.pwm === undefined ||
+      (v.pwm &&
+        typeof v.pwm === "object" &&
+        !Array.isArray(v.pwm) &&
+        Object.entries(v.pwm).every(
+          ([key, value]) =>
+            /^(?:[0-9]{1,3}:)?(?:[1-9]|1[0-6])$/.test(key) &&
+            valid(value, 500, 2500),
+        ))) &&
+    (t.power_w == null ||
+      (t.voltage_v !== null &&
+        t.current_a !== null &&
+        Math.abs(t.voltage_v * t.current_a - t.power_w) < 1e-6))
+  );
+}
+
 export function readLink(input: unknown) {
   const b = input as Extra & {
     version: number;
@@ -142,6 +229,12 @@ export function readLink(input: unknown) {
     a = v?.assessment;
   if (
     b?.version !== 1 ||
+    (b.control !== undefined && !validControl(b.control)) ||
+    (b.recording != null &&
+      (!["FLIGHT", "HOVER"].includes(b.recording.phase) ||
+        ![b.recording.v, b.recording.p, b.recording.m ?? 0].every(
+          (n) => Number.isInteger(n) && n >= 0,
+        ))) ||
     !Number.isInteger(b.udp_port) ||
     !valid(b.udp_port, 1, 65535) ||
     !["connected", "waiting", "lost"].includes(b.state) ||
@@ -175,7 +268,13 @@ export function readLink(input: unknown) {
         !a ||
         typeof a.coverage !== "string" ||
         typeof a.calibration !== "string" ||
+        !extended(v) ||
         !strings(a.rules) ||
+        !["power", "propulsion", "sag", "charge", "vibration"].every((k) =>
+          ["UNKNOWN", "ALERT", "IN_RANGE"].includes(a.rules[k]),
+        ) ||
+        Object.keys(a.rules).length !== 5 ||
+        (a.evidence !== undefined && !strings(a.evidence)) ||
         !strings(a.unknown_reasons))
   )
     throw Error("Invalid or stale PX4 response. Use the latest MARE bridge.");
@@ -183,7 +282,23 @@ export function readLink(input: unknown) {
     control: b.control,
     recording: b.recording,
     state: b.state,
-    vehicle: b.vehicle,
+    // Older bridges mixed coning and gyro into the acceleration metric.
+    vehicle:
+      v && !("coning_rad2" in v.telemetry)
+        ? {
+            ...v,
+            telemetry: { ...v.telemetry, vibration_m_s2: null },
+            assessment: {
+              ...v.assessment,
+              coverage: "Legacy bridge",
+              rules: { ...v.assessment.rules, vibration: "UNKNOWN" },
+              unknown_reasons: {
+                ...v.assessment.unknown_reasons,
+                vibration: "Update bridge for separate PX4 metrics",
+              },
+            },
+          }
+        : v,
     udp: b.udp_port,
     reason: "",
   };
@@ -196,9 +311,11 @@ export function disconnect() {
   void lock();
   stop();
   stop = () => {};
-  usePx4.setState(initial);
+  reader = "";
+  usePx4.setState({ ...initial, control: undefined, recording: null });
 }
 export function pair(key: string) {
+  if (lease) void lock();
   stop();
   reader = key;
   const target = local ? "/v1/px4" : localUrl + "/v1/px4";
@@ -215,7 +332,14 @@ export function pair(key: string) {
   usePx4.setState({ state: "pairing", vehicle: null, history: [], reason: "" });
   const drop = (reason: string) => {
     clearOperator();
-    usePx4.setState({ state: "error", vehicle: null, history: [], reason });
+    usePx4.setState({
+      state: "error",
+      vehicle: null,
+      history: [],
+      control: undefined,
+      recording: null,
+      reason,
+    });
   };
   const poll = async () => {
     const abort = (pending = new AbortController());
@@ -256,7 +380,14 @@ export function pair(key: string) {
           if (!cancelled) {
             expiry = undefined;
             clearOperator();
-            usePx4.setState({ state: "lost", vehicle: null, history: [] });
+            usePx4.setState({
+              state: "lost",
+              vehicle: null,
+              history: [],
+              control: undefined,
+              recording: null,
+              reason: "Browser telemetry expired. PX4 link state unverified.",
+            });
           }
         }, remain);
       }
@@ -269,10 +400,7 @@ export function pair(key: string) {
               ...s.history.slice(-59),
               {
                 t: performance.now(),
-                powerW:
-                  v.telemetry.voltage_v != null && v.telemetry.current_a != null
-                    ? v.telemetry.voltage_v * v.telemetry.current_a
-                    : null,
+                powerW: v.telemetry.power_w ?? null,
                 batteryPct: v.telemetry.remaining_pct,
                 altitudeM: v.position?.relative_m ?? null,
               },
@@ -373,6 +501,8 @@ export async function unlock(secret: string) {
     { Authorization: "Bearer " + token },
     4000,
   );
+  if (typeof result.lease !== "string" || !result.lease)
+    throw Error("Invalid operator lease");
   bearer = token;
   lease = result.lease;
   since = performance.now();

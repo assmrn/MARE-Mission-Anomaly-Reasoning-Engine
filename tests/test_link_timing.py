@@ -1,5 +1,6 @@
 """Real loopback sockets and wall-clock deadlines. No PX4 or browser required."""
 
+import itertools
 import socket
 import tempfile
 import threading
@@ -15,6 +16,12 @@ from backend.runtime import Runtime
 
 class LinkTiming(unittest.TestCase):
     def test_continuous_heartbeat_under_slow_mission_and_io(self):
+        self.run_link(False)
+
+    def test_slow_baseline_disk_keeps_rx_tx_and_lease(self):
+        self.run_link(True)
+
+    def run_link(self, calibration):
         with (
             tempfile.TemporaryDirectory() as state,
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as px,
@@ -58,7 +65,7 @@ class LinkTiming(unittest.TestCase):
                         send(pending.pop(0)[1])
                     try:
                         data, _ = px.recvfrom(4096)
-                    except socket.timeout:
+                    except TimeoutError:
                         continue
                     m = mav.MAVLink(None).parse_char(data)
                     self.assertEqual(
@@ -106,7 +113,13 @@ class LinkTiming(unittest.TestCase):
             def run():
                 try:
                     simulator()
-                except Exception as e:
+                except (
+                    AssertionError,
+                    OSError,
+                    ValueError,
+                    IndexError,
+                    AttributeError,
+                ) as e:
                     errors.append(e)
 
             worker = threading.Thread(target=run, daemon=True)
@@ -123,8 +136,46 @@ class LinkTiming(unittest.TestCase):
                 def call(action, p=None):
                     return r.dispatch(action, p or {}, "Bearer " + token, auth["lease"])
 
+                if calibration:
+                    import os
+
+                    from mare.schema import Telemetry
+
+                    with r.cv:
+                        self.assertTrue(
+                            r.cv.wait_for(lambda: r.loaded and not r.loading, 2)
+                        )
+                    self.assertEqual(
+                        r.calibration({"action": "record", "phase": "FLIGHT"})[0], 200
+                    )
+                    with r.cv:
+                        r.record["v"] = [
+                            Telemetry(i * 0.2, "FLIGHT", vibration_m_s2=0.1)
+                            for i in range(20)
+                        ]
+                    original = os.replace
+                    observations = []
+
+                    def slow_replace(src, dst):
+                        for _ in range(5):
+                            time.sleep(0.65)
+                            observations.append((r.rx.hb_serial, r.hb_count, r.lease))
+                        original(src, dst)
+
+                    with patch("backend.runtime.os.replace", slow_replace):
+                        result = r.calibration({"action": "save"})
+                    self.assertEqual(result[0], 200, result)
+                    self.assertTrue(
+                        all(a[0] < b[0] for a, b in itertools.pairwise(observations))
+                    )
+                    self.assertTrue(all(o[2] == auth["lease"] for o in observations))
+                    self.assertGreaterEqual(observations[-1][1] - observations[0][1], 2)
+                    self.assertGreaterEqual(len(heartbeats), 4)
+                    self.assertLessEqual(r.hb_max_gap, 1.5)
+                    self.assertEqual(call("pulse")[0], 200)
+                    return
                 points = [
-                    dict(kind=k, lat=47 + i * 0.0001, lng=8, alt=5)
+                    {"kind": k, "lat": 47 + i * 0.0001, "lng": 8, "alt": 5}
                     for i, k in enumerate(("origin", "waypoint", "destination"))
                 ]
                 delays = iter([2.08])
@@ -133,10 +184,10 @@ class LinkTiming(unittest.TestCase):
                     "backend.control.os.fsync",
                     side_effect=lambda fd: time.sleep(next(delays, 0)),
                 ):
-                    st, body = call("upload", dict(points=points))
+                    st, body = call("upload", {"points": points})
                 self.assertEqual(st, 200, body)
                 self.assertEqual(call("pulse")[0], 200)
-                st, body = call("start", dict(points=points))
+                st, body = call("start", {"points": points})
                 self.assertEqual(st, 200, body)
                 end = time.monotonic()
                 self.assertFalse(errors)
@@ -145,20 +196,20 @@ class LinkTiming(unittest.TestCase):
                 self.assertGreaterEqual(metrics["count"], 6)
                 self.assertLessEqual(metrics["max_gap_ms"], 1500)
                 print(
-                    f"GCS socket max gap {1000 * max(b - a for a, b in zip(heartbeats, heartbeats[1:])):.1f} ms over {end - start:.2f} s",
+                    f"GCS socket max gap {1000 * max(b - a for a, b in itertools.pairwise(heartbeats)):.1f} ms over {end - start:.2f} s",
                     flush=True,
                 )
                 self.assertEqual(call("lock")[0], 200)
                 self.assertGreaterEqual(len(heartbeats), 6, heartbeats)
                 times = [start, *heartbeats, end]
                 self.assertLessEqual(
-                    max(b - a for a, b in zip(times, times[1:])), 1.5, times
+                    max(b - a for a, b in itertools.pairwise(times)), 1.5, times
                 )
                 self.assertTrue(
-                    all(0.9 < b - a <= 1.5 for a, b in zip(heartbeats, heartbeats[1:]))
+                    all(0.9 < b - a <= 1.5 for a, b in itertools.pairwise(heartbeats))
                 )
                 self.assertTrue(
-                    all((b - a) % 256 == 1 for a, b in zip(received, received[1:]))
+                    all((b - a) % 256 == 1 for a, b in itertools.pairwise(received))
                 )
                 n = len(heartbeats)
                 time.sleep(1.1)
@@ -250,7 +301,7 @@ class LinkTiming(unittest.TestCase):
                         send(False)
                         try:
                             data, peer = px.recvfrom(2048)
-                        except socket.timeout:
+                        except TimeoutError:
                             continue
                         msg = mav.MAVLink(None).parse_char(data)
                         if msg.get_type() == "HEARTBEAT":
@@ -264,7 +315,7 @@ class LinkTiming(unittest.TestCase):
                             )
                     self.assertGreaterEqual(len(stamps), 3)
                     self.assertLessEqual(
-                        max(b - a for a, b in zip(stamps, stamps[1:])), 1.5
+                        max(b - a for a, b in itertools.pairwise(stamps)), 1.5
                     )
                     self.assertGreater(r.rx.last_hb, begin + 1.8)
                     self.assertTrue(all(t.is_alive() for t in workers))

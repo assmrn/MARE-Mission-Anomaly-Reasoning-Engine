@@ -220,8 +220,8 @@ export function OverrideBar() {
     <div className="shrink-0 text-xs">
       {lost && (
         <p role="alert" className="bg-red-950 text-red-100 p-2">
-          Link lost. Override unavailable. Check PX4 independently. Autonomous
-          flight may continue.
+          Telemetry unavailable. Override unavailable. Check PX4 independently.
+          Autonomous flight may continue.
         </p>
       )}
       {warnings.length > 0 && (
@@ -427,13 +427,13 @@ export function Calibration() {
     <div className="space-y-2 py-2 text-xs">
       <strong>Calibrate from live flight</strong>
       <p className="text-muted-foreground">
-        Record steady nominal flight for 15–30 seconds. Saving replaces this
-        phase. Sag needs varying load.
+        Record steady nominal flight for 15–30 seconds. Saving updates eligible
+        fits. Sag and RPM need varying load.
       </p>
       {r ? (
         <>
           <p>
-            {r.phase} · Vibration {r.v} · Power {r.p}
+            {r.phase} · Vibration {r.v} · Power {r.p} · RPM {r.m ?? 0}
           </p>
           <Button size="sm" disabled={busy} onClick={() => void run("save")}>
             Save baseline

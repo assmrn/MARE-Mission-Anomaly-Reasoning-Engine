@@ -12,26 +12,10 @@ try:
 except ImportError:  # development outside the standalone zip
     from pymavlink.dialects.v20 import common as mav
 from mare.diagnosis import Monitor
-from mare.schema import CHANNELS, Cache
+from mare.esc import register
+from mare.schema import CHANNELS, Cache, px4_vibration
 
-# Some pymavlink releases predate common.xml #291. Register only the
-# receive layout so the normal MAVLink 2 parser still checks the frame CRC.
-if 291 not in mav.mavlink_map:
-
-    class EscStatus(mav.MAVLink_message):
-        id = 291
-        msgname = "ESC_STATUS"
-        unpacker = struct.Struct("<Q4i4f4fB")
-        orders = [4, 0, 1, 2, 3]
-        lengths = [1, 4, 4, 4, 1]
-        crc_extra = 10
-
-        def __init__(self, index, time_usec, rpm, voltage, current):
-            super().__init__(291, "ESC_STATUS")
-            self.index = index
-            self.rpm = rpm
-
-    mav.mavlink_map[291] = EscStatus
+register(mav)
 
 HEARTBEAT_TTL = 3.0
 FIELD_TTL = 2.5
@@ -108,6 +92,7 @@ class Receiver:
         self.port = port
         self.peer = None
         self.sid = None
+        self.hb_serial = 0
         self.last_hb = None
         self.frames = {}
         self.cache = Cache()
@@ -116,7 +101,7 @@ class Receiver:
         self.companion = None
         self.on_extra = None
         self.monitor = Monitor(
-            SimpleNamespace(enabled=set(CHANNELS), identity=lambda: {})
+            SimpleNamespace(enabled=set(CHANNELS), identity=dict, get=lambda key: None)
         )
 
     def expire(self, now):
@@ -126,7 +111,6 @@ class Receiver:
             self.frames.clear()
             self.cache = Cache()
             self.monitor.window.values.clear()
-            print("PX4 heartbeat lost. Waiting for the same vehicle.", flush=True)
 
     def ingest(self, data, addr, now=None):
         now = time.monotonic() if now is None else now
@@ -156,11 +140,7 @@ class Receiver:
                     mav.MAV_TYPE_ONBOARD_CONTROLLER,
                 ):
                     continue
-                if self.peer is None:
-                    print(
-                        f"PX4 connected | system {sid} | UDP {self.port}",
-                        flush=True,
-                    )
+                self.hb_serial += 1
                 self.peer, self.sid, self.last_hb = addr, sid, now
             if self.peer is None:
                 continue
@@ -181,11 +161,10 @@ class Receiver:
                     now, command=m.throttle / 100 if m.throttle <= 100 else None
                 )
             elif name == "VIBRATION":
-                a = math.hypot(m.vibration_x, m.vibration_y, m.vibration_z)
                 self.cache.put(
                     now,
                     phase=self.phase(now),
-                    vibration_m_s2=a if math.isfinite(a) else None,
+                    **px4_vibration(m),
                 )
                 # Only the receive loop advances RMS, independent of HTTP polling.
                 self.monitor.window.rms(self.cache.snapshot(now))
@@ -215,12 +194,12 @@ class Receiver:
     def snapshot(self, now=None):
         now = time.monotonic() if now is None else now
         self.expire(now)
-        result = dict(
-            version=1,
-            udp_port=self.port,
-            vehicle=None,
-            state="waiting" if self.sid is None else "lost",
-        )
+        result = {
+            "version": 1,
+            "udp_port": self.port,
+            "vehicle": None,
+            "state": "waiting" if self.sid is None else "lost",
+        }
         if not self.peer:
             return result
 
@@ -240,31 +219,31 @@ class Receiver:
             pos
             and -900000000 <= pos.lat <= 900000000
             and -1800000000 <= pos.lon <= 1800000000
+            and (pos.lat or pos.lon or (gps and gps.fix_type >= 3))
         ):
-            if pos.lat or pos.lon or (gps and gps.fix_type >= 3):
-                position = dict(
-                    lat=pos.lat / 1e7,
-                    lon=pos.lon / 1e7,
-                    relative_m=pos.relative_alt / 1000,
-                    amsl_m=pos.alt / 1000,
-                    speed_ms=math.hypot(pos.vx, pos.vy) / 100,
-                    heading_deg=pos.hdg / 100 if pos.hdg < 36000 else None,
-                )
+            position = {
+                "lat": pos.lat / 1e7,
+                "lon": pos.lon / 1e7,
+                "relative_m": pos.relative_alt / 1000,
+                "amsl_m": pos.alt / 1000,
+                "speed_ms": math.hypot(pos.vx, pos.vy) / 100,
+                "heading_deg": pos.hdg / 100 if pos.hdg < 36000 else None,
+            }
         result.update(
             state="connected",
-            vehicle=dict(
-                system_id=self.sid,
-                heartbeat_age_ms=int((now - self.last_hb) * 1000),
-                armed=armed,
-                flight_mode=flight_mode(hb),
-                position=position,
-                hdop=gps.eph / 100 if gps and gps.eph != 65535 else None,
-                fix=gps.fix_type if gps and gps.fix_type <= 8 else None,
-                satellites=gps.satellites_visible
+            vehicle={
+                "system_id": self.sid,
+                "heartbeat_age_ms": int((now - self.last_hb) * 1000),
+                "armed": armed,
+                "flight_mode": flight_mode(hb),
+                "position": position,
+                "hdop": gps.eph / 100 if gps and gps.eph != 65535 else None,
+                "fix": gps.fix_type if gps and gps.fix_type <= 8 else None,
+                "satellites": gps.satellites_visible
                 if gps and gps.satellites_visible != 255
                 else None,
-                telemetry=x.json(),
-                assessment=self.monitor.assess(x, observe=False),
-            ),
+                "telemetry": {**x.json(), "power_w": x.power_w},
+                "assessment": self.monitor.assess(x, observe=False),
+            },
         )
         return result

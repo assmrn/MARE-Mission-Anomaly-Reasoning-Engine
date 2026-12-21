@@ -20,7 +20,7 @@ PEER = ("127.0.0.1", 14580)
 SECRET = "z" * 32
 AUTH = "Bearer " + SECRET
 POINTS = [
-    dict(kind=k, lat=47 + i * 0.0001, lng=8, alt=5)
+    {"kind": k, "lat": 47 + i * 0.0001, "lng": 8, "alt": 5}
     for i, k in enumerate(("origin", "waypoint", "destination"))
 ]
 
@@ -53,7 +53,10 @@ class Flight(TestCase):
 
     def feed(self, *frames, at=None):
         with self.r.cv:
-            self.r.rx.ingest(b"".join(m.pack(self.p) for m in frames), PEER, at)
+            for m in frames:
+                data = m.pack(self.p)
+                self.p.seq = (self.p.seq + 1) % 256
+                self.r.rx.ingest(data, PEER, at)
 
     def sendto(self, data, addr):
         self.assertEqual(addr, PEER)
@@ -76,6 +79,59 @@ class Flight(TestCase):
     def ack(self, m, value=0, target=GCS):
         return self.p.command_ack_encode(m.command, value, 0, 0, target, COMPONENT)
 
+    def test_reserved_emergency_lane_and_bounded_admission(self):
+        self.unlock()
+        self.feed(self.hb(True, 4), self.ext(2))
+        started, release = Event(), Event()
+        original = self.r.append_audit
+
+        def stalled(entry):
+            if entry["command"] == "hold" and entry["result"] == "REQUESTED":
+                started.set()
+                release.wait(5)
+            original(entry)
+
+        ordinary = []
+        self.reply = lambda m: self.feed(self.ack(m), self.hb(True, 5))
+        with patch.object(self.r, "append_audit", stalled):
+            worker = Thread(target=lambda: ordinary.append(self.call("hold")))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(1))
+                before = clock()
+                self.assertEqual(self.call("emergency-rtl")[0], 200)
+                self.assertLess(clock() - before, 1)
+            finally:
+                release.set()
+                worker.join(2)
+        self.assertEqual(ordinary[0][0], 409)
+        self.assertEqual(
+            [m.command for m in self.sent if m.get_type() == "COMMAND_LONG"], [20]
+        )
+
+    def test_emergency_audit_deadline_and_post_confirmation_failure(self):
+        self.unlock()
+        self.feed(self.hb(True, 4), self.ext(2))
+        release = Event()
+        try:
+            with patch.object(self.r, "append_audit", lambda entry: release.wait(5)):
+                before = clock()
+                code, body = self.call("emergency-hold")
+                self.assertLess(clock() - before, 1)
+                self.assertEqual(code, 503)
+                self.assertIn("No flight command dispatched", body["detail"])
+                self.assertEqual(len(self.sent), 1)
+        finally:
+            release.set()
+        self.r.audit_slots[True].result(timeout=2)
+        self.reply = lambda m: self.feed(self.ack(m), self.hb(True, 6))
+        with patch.object(self.r, "append_audit", side_effect=[None, OSError()]):
+            code, body = self.call("emergency-land")
+        self.assertEqual(code, 503)
+        self.assertIn("confirmation observed", body["detail"])
+        self.assertEqual(body["ack"], "MAV_RESULT_ACCEPTED")
+        self.assertEqual(self.call("hold")[0], 503)
+
     def test_opt_in_bearer_lease_and_ack(self):
         self.assertEqual(Runtime().dispatch("arm", {}, AUTH)[0], 403)
         self.assertEqual(self.r.dispatch("unlock", {"sitl": True})[0], 401)
@@ -92,7 +148,7 @@ class Flight(TestCase):
             self.ack(m, 2, 255), self.ack(m, 5), self.ack(m), self.hb(True)
         )
         self.assertEqual(
-            self.call("arm"), (200, dict(ack="MAV_RESULT_ACCEPTED", confirmed=True))
+            self.call("arm"), (200, {"ack": "MAV_RESULT_ACCEPTED", "confirmed": True})
         )
         self.assertEqual(self.sent[-1].param2, 0)
         log = (self.root / "commands.jsonl").read_text()
@@ -108,7 +164,7 @@ class Flight(TestCase):
         self.unlock()
         text = b"Preflight Fail: No connection to the GCS"
         for value, name in [(1, "TEMPORARILY_REJECTED"), (2, "DENIED")]:
-            self.reply = lambda m: self.feed(
+            self.reply = lambda m, value=value: self.feed(
                 self.ack(m, value), self.p.statustext_encode(3, text)
             )
             status, body = self.call("arm")
@@ -125,6 +181,141 @@ class Flight(TestCase):
 
             self.assertEqual(self.sent[-1].get_type(), "HEARTBEAT")
 
+    def test_equal_clock_requires_a_new_heartbeat(self):
+        self.unlock()
+        now = clock()
+        self.reply = lambda m: self.feed(self.ack(m), self.hb(True), at=now)
+        with patch("backend.control.clock", return_value=now):
+            self.assertEqual(self.call("arm")[0], 200)
+        with self.r.cv, self.assertRaisesRegex(Refusal, "No telemetry"):
+            self.r.confirm(
+                self.r.generation,
+                (now - 9, self.r.rx.hb_serial),
+                "MAV_RESULT_ACCEPTED",
+                True,
+            )
+
+    def test_delayed_ack_replay_and_timeout_quarantine(self):
+        self.unlock()
+        saved = []
+
+        def capture(m):
+            saved.append(self.ack(m).pack(self.p))
+            self.feed(self.ack(m), self.hb(True))
+
+        self.reply = capture
+        self.assertEqual(self.call("arm")[0], 200)
+
+        def delayed(m):
+            self.r.rx.ingest(saved[0], PEER)
+            self.feed(self.ack(m, target=0), self.hb(False))
+
+        self.reply = delayed
+        with self.r.cv:
+            with self.assertRaisesRegex(Refusal, "timeout"):
+                self.r.send_cmd(self.r.generation, 400, [0], 0.05)
+            with self.assertRaisesRegex(Refusal, "unresolved"):
+                self.r.send_cmd(self.r.generation, 400, [0], 0.05)
+
+    def test_readback_retries_dropped_count_and_item(self):
+        self.prepare_start()
+        seen = []
+
+        def respond(m):
+            kind = m.get_type()
+            key = (kind, getattr(m, "seq", None))
+            seen.append(key)
+            if kind == "MISSION_REQUEST_LIST" and seen.count(key) == 2:
+                self.feed(self.p.mission_count_encode(GCS, COMPONENT, len(POINTS)))
+            if kind == "MISSION_REQUEST_INT" and (m.seq or seen.count(key) == 2):
+                point = POINTS[m.seq]
+                self.feed(
+                    self.hb(True),
+                    self.ext(2),
+                    self.pos(),
+                    self.p.mission_item_int_encode(
+                        GCS,
+                        COMPONENT,
+                        m.seq,
+                        6,
+                        16,
+                        0,
+                        1,
+                        0,
+                        2,
+                        0,
+                        float("nan"),
+                        round(point["lat"] * 1e7),
+                        80000000,
+                        5,
+                    ),
+                )
+
+        self.reply = respond
+        with self.r.cv:
+            self.r.verify_plan(self.r.generation, POINTS)
+        self.assertEqual(seen.count(("MISSION_REQUEST_LIST", None)), 2)
+        self.assertEqual(seen.count(("MISSION_REQUEST_INT", 0)), 2)
+        self.assertEqual(seen[-1][0], "MISSION_ACK")
+
+    def test_flight_audit_requires_chronology_identity_and_ground(self):
+        from copy import deepcopy
+
+        from frontend.script.check_flight import verify
+
+        self.unlock()
+        self.reply = lambda m: self.feed(self.ack(m), self.hb(True))
+        self.assertEqual(self.call("arm")[0], 200)
+        self.reply = lambda m: self.feed(self.ack(m), self.hb(True, 2), self.ext(2))
+        self.assertEqual(self.call("takeoff", {"altitude_m": 5})[0], 200)
+        self.feed(self.hb(True), self.ext(2), self.pos())
+
+        def upload(m):
+            if m.get_type() == "MISSION_COUNT":
+                self.feed(self.p.mission_request_int_encode(GCS, COMPONENT, 0))
+            elif m.seq < 2:
+                self.feed(self.p.mission_request_int_encode(GCS, COMPONENT, m.seq + 1))
+            else:
+                self.feed(self.p.mission_ack_encode(GCS, COMPONENT, 0))
+
+        self.reply = upload
+        self.assertEqual(self.call("upload", {"points": POINTS})[0], 200)
+        self.reply = lambda m: self.feed(self.ack(m), self.hb(True, 4))
+        with patch.object(self.r, "verify_plan"):
+            self.assertEqual(self.call("start", {"points": POINTS})[0], 200)
+        self.reply = lambda m: self.feed(self.ack(m), self.hb(True, 6))
+        self.assertEqual(self.call("emergency-land")[0], 200)
+        self.feed(self.ext(1))
+        self.reply = lambda m: self.feed(self.ack(m), self.hb(False))
+        self.assertEqual(self.call("disarm")[0], 200)
+        rows = [
+            json.loads(line)
+            for line in (self.root / "commands.jsonl").read_text().splitlines()
+        ]
+        verify(rows)
+        for case in ["empty", "interruption", "clock", "terminal", "plan", "orphan"]:
+            bad = deepcopy(rows)
+            if case == "empty":
+                for e in bad:
+                    if e["command"] == "upload":
+                        e.update(params={"points": []}, confirmed=0)
+            if case == "plan":
+                for e in bad:
+                    if e["command"] == "start" and "points" in e["params"]:
+                        e["params"]["points"][0]["alt"] = 12
+            if case == "clock":
+                bad[-1]["at"] = "2001-01-01T00:00:00+00:00"
+            if case == "terminal":
+                bad[-1]["observed_phase"] = "FLIGHT"
+            if case == "orphan":
+                bad.pop(-2)
+            if case == "interruption":
+                bad.insert(
+                    -2, {**bad[-3], "command": "emergency-rtl", "result": "UNCONFIRMED"}
+                )
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                verify(bad)
+
     def test_no_ack_no_confirmation(self):
         self.unlock()
         with self.r.cv:
@@ -132,7 +323,10 @@ class Flight(TestCase):
                 self.r.send_cmd(self.r.generation, 400, [1], 0.02)
             with self.assertRaisesRegex(Refusal, "No telemetry confirmation"):
                 self.r.confirm(
-                    self.r.generation, clock() - 9, "MAV_RESULT_ACCEPTED", True
+                    self.r.generation,
+                    (clock() - 9, self.r.rx.hb_serial),
+                    "MAV_RESULT_ACCEPTED",
+                    True,
                 )
 
     def test_bounds_default_altitude_and_airborne_disarm(self):
@@ -155,16 +349,16 @@ class Flight(TestCase):
         self.assertEqual(self.call("prepare-kill")[0], 422)
 
         def prepare():
-            return self.call("prepare-kill", dict(accept_crash=True))[1]["challenge"]
+            return self.call("prepare-kill", {"accept_crash": True})[1]["challenge"]
 
         challenge = prepare()
         self.assertEqual(
-            self.call("kill", dict(challenge=challenge, phrase="wrong"))[0], 403
+            self.call("kill", {"challenge": challenge, "phrase": "wrong"})[0], 403
         )
         self.assertEqual(
-            self.call("kill", dict(challenge=challenge, phrase="KILL MOTORS"))[0], 403
+            self.call("kill", {"challenge": challenge, "phrase": "KILL MOTORS"})[0], 403
         )
-        payload = dict(challenge=prepare(), phrase="KILL MOTORS")
+        payload = {"challenge": prepare(), "phrase": "KILL MOTORS"}
         self.reply = lambda m: self.feed(self.ack(m), self.hb())
         self.assertEqual(self.call("kill", payload)[0], 200)
         self.assertEqual((self.sent[-1].param1, self.sent[-1].param2), (0, 21196))
@@ -181,7 +375,7 @@ class Flight(TestCase):
             self.feed(self.hb(True), self.ext(2), self.pos())
             entered = Event()
 
-            def respond(m):
+            def respond(m, entered=entered, mode=mode):
                 if m.get_type() == "MISSION_COUNT":
                     self.feed(self.p.mission_request_int_encode(GCS, COMPONENT, 0))
                 if m.get_type() == "MISSION_ITEM_INT":
@@ -192,8 +386,8 @@ class Flight(TestCase):
             self.reply = respond
             interrupted = []
             t = Thread(
-                target=lambda: interrupted.append(
-                    self.call("upload", dict(points=POINTS))
+                target=lambda interrupted=interrupted: interrupted.append(
+                    self.call("upload", {"points": POINTS})
                 )
             )
             t.start()
@@ -242,7 +436,7 @@ class Flight(TestCase):
                 self.feed(self.ack(m), self.hb(True, 4))
 
         self.reply = respond
-        payload = dict(points=POINTS)
+        payload = {"points": POINTS}
         self.assertEqual(self.call("upload", payload)[1]["ack"], "MAV_MISSION_ACCEPTED")
         self.assertEqual(self.call("start", payload)[0], 409)
         self.assertFalse(any(m.get_type() == "COMMAND_LONG" for m in self.sent))
@@ -265,7 +459,7 @@ class Flight(TestCase):
         self.unlock()
         for mode, landed in ((2, 2), (2, 3), (3, 1), (3, 0), (4, 2)):
             self.feed(self.hb(True, mode), self.ext(landed), self.pos())
-            status, body = self.call("upload", dict(points=POINTS))
+            status, body = self.call("upload", {"points": POINTS})
             self.assertEqual(status, 409)
             self.assertIn("Hold", body["detail"])
             self.assertFalse(
@@ -273,7 +467,7 @@ class Flight(TestCase):
             )
         position = self.p.heartbeat_encode(2, 12, 129, 3 << 16, 4)
         self.feed(position, self.ext(2), self.pos())
-        self.assertEqual(self.call("upload", dict(points=POINTS))[0], 409)
+        self.assertEqual(self.call("upload", {"points": POINTS})[0], 409)
         self.assertFalse([m for m in self.sent if m.get_type().startswith("MISSION_")])
 
     def test_interrupt_before_first_request_never_sends_ack(self):
@@ -290,7 +484,7 @@ class Flight(TestCase):
         self.reply = respond
         out = []
         worker = Thread(
-            target=lambda: out.append(self.call("upload", dict(points=POINTS)))
+            target=lambda: out.append(self.call("upload", {"points": POINTS}))
         )
         worker.start()
         self.assertTrue(waiting.wait(1))
@@ -393,7 +587,7 @@ class Flight(TestCase):
 
         self.reply = respond
         for op in ["upload", "start"]:
-            self.assertEqual(self.call(op, dict(points=POINTS))[0], 200)
+            self.assertEqual(self.call(op, {"points": POINTS})[0], 200)
         self.assertEqual(
             trace,
             ["MISSION_COUNT"]
@@ -408,7 +602,7 @@ class Flight(TestCase):
         self.unlock()
         self.feed(self.hb(True), self.ext(2), self.pos())
         self.reply = lambda m: self.feed(self.p.mission_ack_encode(GCS, COMPONENT, 1))
-        self.assertEqual(self.call("upload", dict(points=POINTS))[0], 409)
+        self.assertEqual(self.call("upload", {"points": POINTS})[0], 409)
         self.assertEqual(
             [m.get_type() for m in self.sent if m.get_type().startswith("MISSION_")],
             ["MISSION_COUNT"],
@@ -429,7 +623,7 @@ class Flight(TestCase):
             self.feed(self.hb(True), self.ext(2), self.pos())
             self.reply = lambda m, code=code: self.feed(self.ack(m, code))
             with patch.object(self.r, "verify_plan") as readback:
-                status, result = self.call("start", dict(points=POINTS))
+                status, result = self.call("start", {"points": POINTS})
             self.assertEqual(status, 409)
             self.assertIn("MAV_CMD_DO_SET_MODE (176)", result["detail"])
             self.assertEqual(readback.call_count, 1)
@@ -443,8 +637,36 @@ class Flight(TestCase):
                 self.r, "send_cmd", side_effect=Refusal("timeout", 504, "TIMEOUT")
             ) as send,
         ):
-            self.assertEqual(self.call("start", dict(points=POINTS))[0], 504)
+            self.assertEqual(self.call("start", {"points": POINTS})[0], 504)
             self.assertEqual(send.call_count, 1)
+
+    def test_expired_failsafe_values_and_exception_masks(self):
+        t = clock()
+        self.feed(
+            self.p.param_value_encode(b"COM_DLL_EXCEPT", 2, 9, 1, 0),
+            self.p.param_value_encode(b"COM_DL_LOSS_T", 1, 9, 1, 0),
+            at=t,
+        )
+        self.assertIn("COM_DLL_EXCEPT=2", " ".join(self.r.status(t)["warnings"]))
+        self.assertIn("COM_DL_LOSS_T=1", " ".join(self.r.status(t)["warnings"]))
+        self.r.parameter_times["COM_DLL_EXCEPT"] = t - 26
+        self.r.tick(t)
+        self.assertNotIn("COM_DLL_EXCEPT", self.r.params)
+        self.assertIn("COM_DLL_EXCEPT", " ".join(self.r.status(t)["warnings"]))
+
+    def test_reordered_heartbeat_cannot_confirm_new_state(self):
+        self.unlock()
+        t = clock()
+        watermark = self.r.rx.hb_serial
+        stale = self.hb(True).pack(self.p)
+        self.p.seq = (self.p.seq + 1) % 256
+        self.feed(self.hb(False))
+        with self.r.cv:
+            self.r.rx.ingest(stale, PEER)
+            with self.assertRaisesRegex(Refusal, "No telemetry"):
+                self.r.confirm(
+                    self.r.generation, (t - 8, watermark), "MAV_RESULT_ACCEPTED", True
+                )
 
     def test_heartbeat_lease_link_and_autonomy_timeout(self):
         self.unlock()
@@ -480,7 +702,21 @@ class Flight(TestCase):
         ):
             from backend import app
 
-            with TestClient(app.app) as client:
+            with TestClient(
+                app.app, base_url="http://localhost", client=("127.0.0.1", 12345)
+            ) as client:
+                self.assertEqual(
+                    client.get(
+                        "/telemetry", headers={"Origin": "https://outside.invalid"}
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    client.get(
+                        "/telemetry", headers={"Host": "outside.invalid"}
+                    ).status_code,
+                    403,
+                )
                 self.assertEqual(client.get("/health").status_code, 200)
                 self.assertEqual(
                     client.post("/v1/control/arm", json={}).status_code, 404
@@ -520,12 +756,12 @@ class Flight(TestCase):
         self.assertEqual(self.r.snapshot()["vehicle"]["telemetry"]["voltage_v"], 15.5)
 
     def test_live_baseline_persistence_and_no_poll_counting(self):
-        for phase in ["FLIGHT", "HOVER"]:
-            base = clock()
+        for index, phase in enumerate(["FLIGHT", "HOVER"]):
+            base = clock() + index * 6
             self.feed(self.hb(True), self.ext(2), self.pos(), at=base)
             with patch("backend.runtime.clock", return_value=base):
                 self.assertEqual(
-                    self.r.calibration(dict(action="record", phase=phase))[0], 200
+                    self.r.calibration({"action": "record", "phase": phase})[0], 200
                 )
             for i in range(1, 19):
                 t = base + i * 0.25
@@ -535,13 +771,19 @@ class Flight(TestCase):
                     self.pos(),
                     self.p.vibration_encode(i, 0.01, 0, 0, 0, 0, 0),
                     self.sys(200 + i * 10, 16000 - i * 10),
+                    self.p.vfr_hud_encode(0, 0, 0, 30 + i, 0, 0),
                     at=t,
                 )
+                self.r.rx.cache.put(t, **{f"#{k}": 3000 + i * 100 for k in range(4)})
                 self.r.sample(t)
                 self.r.sample(t + 0.01)
             self.assertEqual(len(self.r.record["v"]), 18)
             with patch("backend.runtime.clock", return_value=t):
-                self.assertEqual(self.r.calibration(dict(action="save"))[0], 200)
+                self.assertEqual(self.r.calibration({"action": "save"})[0], 200)
+                self.r.rx.cache.values.pop(
+                    "vibration_m_s2"
+                )  # simulate reconnect before new readings
+                self.r.rx.cache.values.pop("phase")
                 self.r.loaded = None
                 self.r.load()
                 self.feed(self.p.vibration_encode(30, 0.01, 0, 0, 0, 0, 0), at=t - 0.1)
@@ -555,8 +797,8 @@ class Flight(TestCase):
                 self.feed(self.p.vibration_encode(31, 0.01, 0, 0, 0, 0, 0), at=t)
                 a = self.r.snapshot()["vehicle"]["assessment"]
                 for k in ("power", "vibration", "sag"):
-                    self.assertEqual(a["rules"][k], "IN_RANGE")
-                self.assertEqual(a["rules"]["propulsion"], "UNKNOWN")
+                    self.assertEqual(a["rules"][k], "IN_RANGE", a)
+                self.assertEqual(a["rules"]["propulsion"], "IN_RANGE")
                 self.assertEqual(self.r.rx.monitor.phases[phase]["power"]["n"], 18)
                 self.assertIn("date", self.r.rx.monitor.phases[phase]["power"])
         self.assertEqual(set(self.r.rx.monitor.phases), {"HOVER", "FLIGHT"})
@@ -568,7 +810,10 @@ class Flight(TestCase):
         header = struct.pack("<BBBBBBBHB", 253, len(payload), 0, 0, 1, 1, 1, 291, 0)
         crc = mav.x25crc(header[1:] + payload + bytes([10])).crc
         packet = header + payload + struct.pack("<H", crc)
-        self.assertEqual(list(messages(packet))[0].get_type(), "ESC_STATUS")
+        from mare.adapters.live import mav as cli_mav
+
+        self.assertEqual(cli_mav.MAVLink(None).parse_char(packet).rpm[3], 400)
+        self.assertEqual(next(messages(packet)).get_type(), "ESC_STATUS")
         with self.r.cv:
             self.r.rx.ingest(packet, PEER)
             self.assertEqual(

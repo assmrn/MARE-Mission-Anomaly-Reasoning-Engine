@@ -32,7 +32,10 @@ export function normalizeBearing(deg: number): number {
 }
 
 /** Camera's absolute compass bearing — see the yaw convention doc above. */
-export function computeCameraBearing(vehicleHeadingDeg: number, mountYawOffsetDeg: number): number {
+export function computeCameraBearing(
+  vehicleHeadingDeg: number,
+  mountYawOffsetDeg: number,
+): number {
   return normalizeBearing(vehicleHeadingDeg + mountYawOffsetDeg);
 }
 
@@ -42,14 +45,26 @@ export function computeCameraBearing(vehicleHeadingDeg: number, mountYawOffsetDe
  * NOT a flat-earth degrees-per-meter approximation, which would be
  * measurably wrong for east-west distances away from the equator.
  */
-export function destinationPoint(lat: number, lng: number, bearingDeg: number, distanceM: number): [number, number] {
+export function destinationPoint(
+  lat: number,
+  lng: number,
+  bearingDeg: number,
+  distanceM: number,
+): [number, number] {
   const δ = distanceM / EARTH_RADIUS_M; // angular distance
   const θ = toRad(bearingDeg);
   const φ1 = toRad(lat);
   const λ1 = toRad(lng);
 
-  const φ2 = Math.asin(Math.sin(φ1) * Math.cos(δ) + Math.cos(φ1) * Math.sin(δ) * Math.cos(θ));
-  const λ2 = λ1 + Math.atan2(Math.sin(θ) * Math.sin(δ) * Math.cos(φ1), Math.cos(δ) - Math.sin(φ1) * Math.sin(φ2));
+  const φ2 = Math.asin(
+    Math.sin(φ1) * Math.cos(δ) + Math.cos(φ1) * Math.sin(δ) * Math.cos(θ),
+  );
+  const λ2 =
+    λ1 +
+    Math.atan2(
+      Math.sin(θ) * Math.sin(δ) * Math.cos(φ1),
+      Math.cos(δ) - Math.sin(φ1) * Math.sin(φ2),
+    );
 
   return [toDeg(φ2), toDeg(λ2)];
 }
@@ -60,8 +75,7 @@ export function destinationPoint(lat: number, lng: number, bearingDeg: number, d
  * Leaflet Polygon: [origin, ...arc points from left edge to right edge, origin].
  *
  * `radiusM` is an illustrative visualization distance, not a measured sensor
- * range — see camera-fov-config.ts for why, and HANDOFF_STEP_05.md "FOV
- * calculation" for the documented default.
+ * range. This helper does not establish camera coverage.
  */
 export function buildFovConePolygon(
   originLat: number,
@@ -69,7 +83,7 @@ export function buildFovConePolygon(
   centerBearingDeg: number,
   horizontalFovDeg: number,
   radiusM: number,
-  arcSteps = 10
+  arcSteps = 10,
 ): [number, number][] {
   const halfFov = horizontalFovDeg / 2;
   const startBearing = centerBearingDeg - halfFov;
@@ -77,7 +91,14 @@ export function buildFovConePolygon(
 
   for (let i = 0; i <= arcSteps; i++) {
     const bearing = startBearing + (horizontalFovDeg * i) / arcSteps;
-    points.push(destinationPoint(originLat, originLng, normalizeBearing(bearing), radiusM));
+    points.push(
+      destinationPoint(
+        originLat,
+        originLng,
+        normalizeBearing(bearing),
+        radiusM,
+      ),
+    );
   }
 
   points.push([originLat, originLng]);

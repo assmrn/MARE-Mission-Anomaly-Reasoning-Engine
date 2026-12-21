@@ -16,6 +16,7 @@ class Observations:
 
     def reset_plan(self):
         self.reached = None
+        self.reached_at = None
         self.current = None
         self.nav = None
 
@@ -30,6 +31,10 @@ class Observations:
             advance = (seq - self.sequence + 128) % 256 - 128
             if advance < 0:
                 old = self.sequence + advance
+                if advance < -32:
+                    self.window.clear()
+                    self.seen.clear()
+                    return
                 if old >= self.window[0][1]:
                     self.seen.add(old)
                 return
@@ -69,13 +74,14 @@ class Observations:
             self.current = (now, m.seq, total if 0 < total < 65535 else None)
         elif name == "MISSION_ITEM_REACHED":
             self.reached = m.seq
+            self.reached_at = now
         elif name == "NAV_CONTROLLER_OUTPUT":
             self.nav = (now, m.wp_dist)
-        elif name == "SERVO_OUTPUT_RAW" and m.port < 2:
+        elif name == "SERVO_OUTPUT_RAW" and 0 <= m.port < 256:
             for i in range(1, 17):
                 pwm = getattr(m, f"servo{i}_raw", 0)
                 if 500 <= pwm <= 2500:
-                    self.channels[8 * m.port + i] = (now, pwm)
+                    self.channels[(m.port, i)] = (now, pwm)
         elif name == "BATTERY_STATUS" and m.id == 0:
             cells = [v for v in [*m.voltages, *m.voltages_ext] if v not in (0, 65535)]
             self.cells = (
@@ -92,7 +98,11 @@ class Observations:
         cells = params.get("BAT1_N_CELLS")
         if not isinstance(cells, int) or not 1 <= cells <= 32:
             cells = self.cells[1] if self.cells and now - self.cells[0] <= 3 else None
-        pwm = {i: v for i, (t, v) in self.channels.items() if now - t <= 1.5}
+        pwm = {
+            f"{port}:{i}": v
+            for (port, i), (t, v) in self.channels.items()
+            if now - t <= 1.5
+        }
         current = total = distance = eta = progress = None
         if self.current and now - self.current[0] <= 3:
             _, seq, total = self.current
@@ -100,12 +110,15 @@ class Observations:
                 total = len(points)
             if seq < 65535 and (total is None or seq < total):
                 current = seq
+        reached = (
+            self.reached
+            if self.reached_at is not None and 0 <= now - self.reached_at <= 5
+            else None
+        )
         if current is not None and total:
             done = max(
                 current,
-                (self.reached + 1)
-                if self.reached is not None and self.reached <= current
-                else 0,
+                (reached + 1) if reached is not None and reached <= current else 0,
             )
             progress = round(min(100, done * 100 / total))
         if (
@@ -118,18 +131,18 @@ class Observations:
             speed = (vehicle.get("position") or {}).get("speed_ms")
             if speed and speed >= 0.5:
                 eta = round(distance / speed)
-        return dict(
-            cells=cells,
-            pwm=pwm,
-            loss_pct=loss,
-            rtt_ms=self.rtt[1] if self.rtt and now - self.rtt[0] <= 6 else None,
-            mission=dict(
-                current=current,
-                total=total,
-                reached=self.reached,
-                wp_dist=distance,
-                elapsed_s=elapsed,
-                eta_s=eta,
-                progress=progress,
-            ),
-        )
+        return {
+            "cells": cells,
+            "pwm": pwm,
+            "loss_pct": loss,
+            "rtt_ms": self.rtt[1] if self.rtt and now - self.rtt[0] <= 6 else None,
+            "mission": {
+                "current": current,
+                "total": total,
+                "reached": reached,
+                "wp_dist": distance,
+                "elapsed_s": elapsed,
+                "eta_s": eta,
+                "progress": progress,
+            },
+        }

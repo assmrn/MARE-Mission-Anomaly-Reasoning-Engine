@@ -96,7 +96,7 @@ def run(args):
                         if missing
                         else "input channels observed",
                     )
-                if read(baseline_file).get("vehicle") != profile.identity():
+                if not Monitor(profile, read(baseline_file)).phases:
                     print(WARNING)
                 return
             if (
@@ -125,7 +125,7 @@ def run(args):
                     record = {
                         "source": adapter.name,
                         "utc": datetime.now(UTC).isoformat(),
-                        "telemetry": x.json(),
+                        "telemetry": {**x.json(), "power_w": x.power_w},
                         "assessment": monitor.assess(x),
                     }
                     print(json.dumps(record, allow_nan=False), flush=True)

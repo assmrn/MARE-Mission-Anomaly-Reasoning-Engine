@@ -35,7 +35,15 @@ def csv_rows(path, info):
                     )
                     if info.setdefault(field, val) != val:
                         raise ValueError(f"vehicle changed in CSV: {field}")
-            data = {k: float(row[k]) for k in CHANNELS if k != "rpm" and row.get(k)}
+            data = {
+                k: float(row[k])
+                for k in CHANNELS
+                if k not in ("rpm", "actuator_commands") and row.get(k)
+            }
+            if row.get("actuator_commands"):
+                data["actuator_commands"] = tuple(
+                    map(float, row["actuator_commands"].split("|"))
+                )
             if row.get("rpm"):
                 data["rpm"] = tuple(
                     float(n) if n else None for n in row["rpm"].split("|")
@@ -89,6 +97,8 @@ def ulog_rows(path, info):
             data["phase"] = "GROUND" if r["landed"] else "FLIGHT"
         elif name == "vehicle_imu_status":
             data["vibration_m_s2"] = valid(r.get("accel_vibration_metric"))
+            data["gyro_vibration_rad_s"] = valid(r.get("gyro_vibration_metric"))
+            data["coning_rad2"] = valid(r.get("delta_angle_coning_metric"))
         elif name == "esc_status":
             for i in range(min(int(r.get("esc_count", 0)), 12)):
                 data[f"#{i}"] = (
