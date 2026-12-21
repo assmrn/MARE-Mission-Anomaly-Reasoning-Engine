@@ -2,3 +2,8 @@
 docs/assets/* -text -diff linguist-generated=true
 docs/index.html -text linguist-generated=true
 docs/mare-px4.zip binary linguist-generated=true
+
+# ZIP source bytes are canonical across Windows and Linux checkouts.
+*.py text eol=lf
+SITL.md text eol=lf
+LICENSE text eol=lf
