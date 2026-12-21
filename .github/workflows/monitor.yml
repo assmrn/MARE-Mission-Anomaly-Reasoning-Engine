@@ -12,6 +12,7 @@ jobs:
     env:
       PYTHONUTF8: "1"
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.11", "3.12", "3.13", "3.14"]
@@ -20,7 +21,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install '.[test]'
+      - run: python -m pip install '.[test]' 'pymavlink==2.4.50'
+      - run: python frontend/script/check_imports.py
+      - run: ruff check .
       - run: python -m unittest discover -s tests -v
       - name: Test committed bridge on fresh checkout
         run: python frontend/script/test_px4.py -v
@@ -29,12 +32,14 @@ jobs:
           node-version: "24"
       - run: npm ci
         working-directory: frontend
-      - run: npm run build
-        working-directory: frontend
-      - run: node --test frontend/script/px4.test.mjs
-      - run: node frontend/script/geo.test.ts
+      - run: npm --prefix frontend test
+      - run: npm --prefix frontend run lint
+      - run: npm --prefix frontend run typecheck
+      - run: npm --prefix frontend run build
       - run: python frontend/script/bundle.py
       - run: python frontend/script/test_px4.py -v
+      - if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: python frontend/script/pages.py --check
       - if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         uses: actions/upload-artifact@v4
         with:
@@ -46,6 +51,8 @@ jobs:
           python samples/generate.py
           git diff --exit-code -- samples/
           mare doctor --url samples/nominal.csv
+          mare calibrate --url samples/hexa.csv --state .mare/hexa
+          mare connect --url samples/hexa.csv --state .mare/hexa --limit 1
           mare calibrate --url samples/nominal.csv
           mare connect --url samples/faulted.csv --dashboard .mare/status.html > .mare/events.jsonl
           grep -q '"propulsion": "ALERT"' .mare/events.jsonl
@@ -96,3 +103,28 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes
           fi
+
+  pages:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, container]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.release.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+      - name: Confirm this build is still main
+        run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+      - id: release
+        uses: actions/deploy-pages@v4

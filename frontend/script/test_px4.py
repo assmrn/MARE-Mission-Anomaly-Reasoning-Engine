@@ -231,6 +231,7 @@ class Bridge(unittest.TestCase):
                         if msg.get_type() == "COMMAND_LONG":
                             self.assertEqual(msg.command, 511)
                             seen.append(int(msg.param1))
+                            px.seq = (px.seq + 1) % 256
                             src.sendto(
                                 px.command_ack_encode(511, 0, 0, 0, 245, 190).pack(px),
                                 addr,
