@@ -76,6 +76,55 @@ class Flight(TestCase):
     def ack(self, m, value=0, target=GCS):
         return self.p.command_ack_encode(m.command, value, 0, 0, target, COMPONENT)
 
+    def test_reserved_emergency_lane_and_bounded_admission(self):
+        self.unlock()
+        self.feed(self.hb(True,4),self.ext(2))
+        started,release=Event(),Event()
+        original=self.r.append_audit
+        def stalled(entry):
+            if entry["command"]=="hold" and entry["result"]=="REQUESTED":
+                started.set()
+                release.wait(5)
+            original(entry)
+        ordinary=[]
+        self.reply=lambda m:self.feed(self.ack(m),self.hb(True,5))
+        with patch.object(self.r,"append_audit",stalled):
+            worker=Thread(target=lambda:ordinary.append(self.call("hold")))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(1))
+                before=clock()
+                self.assertEqual(self.call("emergency-rtl")[0],200)
+                self.assertLess(clock()-before,1)
+            finally:
+                release.set()
+                worker.join(2)
+        self.assertEqual(ordinary[0][0],409)
+        self.assertEqual([m.command for m in self.sent if m.get_type()=="COMMAND_LONG"],[20])
+
+    def test_emergency_audit_deadline_and_post_confirmation_failure(self):
+        self.unlock()
+        self.feed(self.hb(True,4),self.ext(2))
+        release=Event()
+        try:
+            with patch.object(self.r,"append_audit",lambda entry:release.wait(5)):
+                before=clock()
+                code,body=self.call("emergency-hold")
+                self.assertLess(clock()-before,1)
+                self.assertEqual(code,503)
+                self.assertIn("No flight command dispatched",body["detail"])
+                self.assertEqual(len(self.sent),1)
+        finally:
+            release.set()
+        self.r.audit_slots[True].result(timeout=2)
+        self.reply=lambda m:self.feed(self.ack(m),self.hb(True,6))
+        with patch.object(self.r,"append_audit",side_effect=[None,OSError()]):
+            code,body=self.call("emergency-land")
+        self.assertEqual(code,503)
+        self.assertIn("confirmation observed",body["detail"])
+        self.assertEqual(body["ack"],"MAV_RESULT_ACCEPTED")
+        self.assertEqual(self.call("hold")[0],503)
+
     def test_opt_in_bearer_lease_and_ack(self):
         self.assertEqual(Runtime().dispatch("arm", {}, AUTH)[0], 403)
         self.assertEqual(self.r.dispatch("unlock", {"sitl": True})[0], 401)
@@ -520,8 +569,8 @@ class Flight(TestCase):
         self.assertEqual(self.r.snapshot()["vehicle"]["telemetry"]["voltage_v"], 15.5)
 
     def test_live_baseline_persistence_and_no_poll_counting(self):
-        for phase in ["FLIGHT", "HOVER"]:
-            base = clock()
+        for index,phase in enumerate(["FLIGHT","HOVER"]):
+            base = clock()+index*6
             self.feed(self.hb(True), self.ext(2), self.pos(), at=base)
             with patch("backend.runtime.clock", return_value=base):
                 self.assertEqual(
@@ -546,6 +595,7 @@ class Flight(TestCase):
             with patch("backend.runtime.clock", return_value=t):
                 self.assertEqual(self.r.calibration(dict(action="save"))[0], 200)
                 self.r.rx.cache.values.pop("vibration_m_s2")  # simulate reconnect before new readings
+                self.r.rx.cache.values.pop("phase")
                 self.r.loaded = None
                 self.r.load()
                 self.feed(self.p.vibration_encode(30, 0.01, 0, 0, 0, 0, 0), at=t - 0.1)
