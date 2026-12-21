@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import serial
 from pymavlink.dialects.v20 import ardupilotmega as mav
 
-from mare.schema import Cache, TelemetryAdapter, numeric
+from mare.schema import Cache, TelemetryAdapter, numeric, px4_vibration
 
 # MAVLink message IDs supported by the installed dialect.
 STREAMS = {
@@ -158,6 +158,9 @@ def decode(cache, t, m, meta):
     elif kind == "SYS_STATUS":
         cache.battery(t, m, m.voltage_battery)
     elif kind == "VIBRATION":
+        if meta.get("autopilot") == "px4":
+            cache.put(t, **px4_vibration(m))
+            return
         mag = hypot(m.vibration_x, m.vibration_y, m.vibration_z)
         cache.put(t, vibration_m_s2=mag if numeric(mag) else None)
     elif kind == "VFR_HUD":
@@ -173,6 +176,9 @@ def decode(cache, t, m, meta):
         offset = m.index if kind == "ESC_STATUS" else int(kind.split("_")[2]) - 1
         for i, r in enumerate(m.rpm):
             if offset + i < 32:
+                if kind == "ESC_STATUS":
+                    cache.put(t, **{f"#{offset + i}": abs(r)})
+                    continue
                 valid = (
                     numeric(r)
                     and r >= 0

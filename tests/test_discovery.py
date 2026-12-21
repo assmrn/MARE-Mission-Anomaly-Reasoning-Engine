@@ -83,7 +83,7 @@ class Discovery(unittest.TestCase):
                 self.assertEqual(
                     (row.voltage_v, row.current_a, row.remaining_pct), (16, 8.1, 1)
                 )
-                self.assertEqual(row.vibration_m_s2, 5)
+                self.assertEqual(row.vibration_m_s2, 0 if family == 12 else 5)
                 self.assertEqual(info["firmware"], "1.15.2+type255")
                 self.assertEqual(info["chemistry"], "LIPO")
                 self.assertEqual(info["motor_count"], 4)
