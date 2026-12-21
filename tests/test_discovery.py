@@ -150,14 +150,14 @@ class Discovery(unittest.TestCase):
         self.assertFalse(next(a.samples()).channels())
 
     def test_udp_defaults_to_loopback_and_respects_explicit_bind(self):
-        for host in ("", "192.0.2.7"):
+        for host in ("", "0.0.0.0", "192.0.2.7"):
             with (
                 self.subTest(host=host),
                 patch("mare.adapters.live.socket.socket") as opened,
             ):
                 wire = Wire(f"udp://{host}:14540", 1)
                 opened.return_value.bind.assert_called_once_with(
-                    (host or "127.0.0.1", 14540)
+                    ("127.0.0.1" if host in ("", "0.0.0.0") else host, 14540)
                 )
                 wire.close()
 

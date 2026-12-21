@@ -61,7 +61,10 @@ class Wire:
         elif self.kind == "udp" and u.port and not u.path:
             self.io = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                self.io.bind((u.hostname or "127.0.0.1", u.port))
+                if not u.hostname or u.hostname == "0.0.0.0":
+                    self.io.bind(("127.0.0.1", u.port))
+                else:
+                    self.io.bind((u.hostname, u.port))
             except OSError:
                 self.io.close()
                 raise
