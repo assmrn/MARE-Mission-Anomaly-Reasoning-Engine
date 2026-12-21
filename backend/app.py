@@ -52,6 +52,21 @@ app = FastAPI(lifespan=lifespan)
 commands = APIRouter()
 
 
+@app.middleware("http")
+async def loopback(request:Request, call_next):
+    host=request.headers.get("host","")
+    if not request.client or request.client.host not in ("127.0.0.1","::1") or request.url.hostname not in ("localhost","127.0.0.1","::1") or request.headers.get("origin") not in (None,"http://"+host):
+        return JSONResponse({"detail":"Local only"},status_code=403)
+    if request.method=="POST":
+        try:
+            size=int(request.headers.get("content-length","0"))
+        except ValueError:
+            size=0
+        if not 0<size<=32768 or "transfer-encoding" in request.headers:
+            return JSONResponse({"detail":"Invalid length"},status_code=413)
+    return await call_next(request)
+
+
 @app.get("/health")
 def health():
     return {"state": app.state.runtime.snapshot()["state"], "gazebo": Node is not None}

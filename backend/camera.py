@@ -94,11 +94,14 @@ class Cameras:
         self.subscribed = {}
         self.frames = {}
         self.last = {}
+        self.generation={}
+        self.frame_lock=threading.Lock()
         self.scan = -100
         self.error = None
         self.stopped = False
 
-    def capture(self, kind, path, msg):
+    def capture(self, kind, path, msg, generation=None):
+        if generation is None:generation=self.generation.get(kind,0)
         if self.stopped or self.subscribed.get(kind) != path:
             return
         now = time.monotonic()
@@ -107,7 +110,10 @@ class Cameras:
         self.last[kind] = now
         try:
             frame = jpeg(msg, kind)
-            self.frames[kind] = (now, frame)
+            with self.frame_lock:
+                if (not self.stopped and self.generation.get(kind,0)==generation
+                    and self.subscribed.get(kind)==path and self.last.get(kind)==now):
+                    self.frames[kind] = (now, frame)
         except (
             ImportError,
             ValueError,
@@ -150,17 +156,19 @@ class Cameras:
                 for kind, path in topics(names, model).items():
                     if path == self.subscribed.get(kind):
                         continue
+                    with self.frame_lock:
+                        self.generation[kind]=self.generation.get(kind,0)+1
                     if kind in self.subscribed:
                         self.node.unsubscribe(self.subscribed.pop(kind))
                         self.frames.pop(kind, None)
 
-                    def handler(k, topic):
+                    def handler(k, topic,generation):
                         def receive(msg):
-                            self.capture(k, topic, msg)
+                            self.capture(k, topic, msg,generation)
 
                         return receive
 
-                    if self.node.subscribe(GzImage, path, handler(kind, path)):
+                    if self.node.subscribe(GzImage, path, handler(kind, path,self.generation[kind])):
                         self.subscribed[kind] = path
             except (
                 RuntimeError,

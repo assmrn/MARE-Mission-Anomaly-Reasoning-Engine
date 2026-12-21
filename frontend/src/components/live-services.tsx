@@ -130,7 +130,7 @@ function Weather() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Badge
             variant={
-              data.badge === "No-Fly"
+              data.badge === "High weather risk"
                 ? "destructive"
                 : data.badge === "Caution"
                   ? "warning"
@@ -145,7 +145,7 @@ function Weather() {
         </div>
         <p className="mt-3 text-xs text-muted-foreground">
           Simulation thresholds only. Caution at 7 m/s wind or gusts, rain or
-          low-visibility weather codes. No-Fly at 12 m/s, 1 mm precipitation or
+          low-visibility weather codes. High weather risk at 12 m/s, 1 mm precipitation or
           thunderstorms. This does not authorize flight.
         </p>
       </Panel>

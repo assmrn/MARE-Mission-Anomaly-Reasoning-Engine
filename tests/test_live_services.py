@@ -51,6 +51,8 @@ class FlightData(TestCase):
         self.assertEqual(fields(10)["loss_pct"], 25)
         obs.track(0, 10.1)
         self.assertEqual(fields(10.1)["loss_pct"], 0)
+        obs.track(160,10.2)
+        self.assertIsNone(fields(10.2)["loss_pct"])
         tx = Mock()
         obs.ping(tx, 11)
         stamp, seq, _, _ = tx.ping_send.call_args.args
@@ -180,11 +182,11 @@ class Services(TestCase):
         self.assertIn("error", w.get(dict(vehicle(), fix=2)))
         get.assert_not_called()
         get.return_value = io.BytesIO(json.dumps(payload).encode())
-        self.assertEqual(w.get(vehicle())["badge"], "Safe to Fly")
+        self.assertEqual(w.get(vehicle())["badge"], "Below weather thresholds")
         self.assertEqual(len(w.get(vehicle())["hours"]), 8)
         get.assert_called_once()
         self.assertIn("latitude=47.4&longitude=8.55", get.call_args.args[0])
-        for gust, badge in [(7, "Caution"), (12, "No-Fly")]:
+        for gust, badge in [(7, "Caution"), (12, "High weather risk")]:
             current["wind_gusts_10m"] = gust
             self.assertEqual(normalize(payload)["badge"], badge)
         w.expires = 0
@@ -231,12 +233,65 @@ class Services(TestCase):
             patch.dict(os.environ, GEMINI_API_KEY="test"),
             patch.dict(sys.modules, {"google": NS(genai=sdk), "google.genai": sdk}),
         ):
-            out = copilot.answer("Question", {"phase": "FLIGHT"})
-        self.assertEqual(out["answer"], "Observations only")
-        data = json.loads(client.models.generate_content.call_args.kwargs["contents"])
-        self.assertEqual(
-            data, dict(question="Question", observations=dict(phase="FLIGHT"))
-        )
+            ctx=copilot.context({"vehicle":vehicle(),"control":{"events":[],"warnings":[]}}, {})
+            ctx["battery_pct"]=12
+            for unsafe in ("Battery 99%. Safe to fly.","Safe to fly","battery\nArm now",""):
+                client.models.generate_content.return_value.text=unsafe
+                out=copilot.answer("Question",ctx)
+                self.assertEqual(out,copilot.local(ctx))
+                self.assertIn("12%",out["answer"])
+                self.assertNotIn("99%",out["answer"])
+            client.models.generate_content.return_value.text="battery"
+            out=copilot.answer("Question",ctx)
+        self.assertIn("Gemini topic",out["source"])
+        self.assertIn("12%",out["answer"])
+        data=json.loads(client.models.generate_content.call_args.kwargs["contents"])
+        self.assertEqual(data,{"question":"Question","observations":ctx})
+
+    def test_copilot_rechecks_live_context(self):
+        runtime=Runtime()
+        old={"vehicle":vehicle(),"control":{"warnings":[],"events":[]}}
+        new={"vehicle":vehicle(),"control":old["control"]}
+        new["vehicle"]["telemetry"]["remaining_pct"]=12
+        with patch.object(runtime,"forecast",return_value={}),patch.object(runtime,"snapshot",side_effect=[old,new,old,old,old,{"vehicle":None}]),patch("backend.runtime.clock",side_effect=[1,2,2,12,12]),patch("backend.runtime.answer",return_value={"answer":"old"}):
+            self.assertIn("12%",runtime.chat({"question":"status"})[1]["answer"])
+            self.assertEqual(runtime.chat({"question":"status"})[1]["source"],"Local rules")
+            self.assertEqual(runtime.chat({"question":"status"})[0],409)
+
+    def test_disconnect_does_not_escape_http_boundary(self):
+        from bridge.__main__ import Handler
+        handler=object.__new__(Handler)
+        handler.path="/test"
+        for error in (BrokenPipeError,ConnectionResetError):
+            with patch.object(handler,"send_reply",side_effect=error):
+                handler.close_connection=False
+                handler.reply(200,b"response")
+                self.assertTrue(handler.close_connection)
+
+    def test_bounded_archive_survives_interrupted_write(self):
+        with TemporaryDirectory() as state,patch("backend.archive.MAX_RECORDS",3):
+            a=Archive(Path(state),Mock())
+            for i in range(6):
+                a.armed=False
+                a.observe(vehicle(),i)
+                a.finish(str(i),i+1)
+            self.assertEqual([row["outcome"] for row in a.records],["5","4","3"])
+            with patch("backend.archive.os.replace",side_effect=OSError()),self.assertRaises(OSError):
+                a.persist([])
+            self.assertEqual(Archive(Path(state),Mock()).records,a.records)
+            runtime=Runtime(state=state)
+            for i in range(10):runtime.defer_archive((i,))
+            self.assertEqual(runtime.archive_pending,(9,))
+
+    def test_late_camera_encoding_cannot_republish(self):
+        cam=camera.Cameras()
+        cam.subscribed["rgb"]="/a"
+        def late(*args):
+            cam.generation["rgb"]=2
+            return b"late"
+        with patch("backend.camera.jpeg",side_effect=late):
+            cam.capture("rgb","/a",None)
+        self.assertFalse(cam.fresh("rgb"))
 
     @patch.dict(os.environ, MARE_DEPTH_TOPIC="", MARE_RGB_TOPIC="")
     def test_optional_cameras_and_topic_discovery(self):

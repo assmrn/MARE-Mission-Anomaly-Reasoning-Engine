@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 
+MAX_RECORDS=500
+
 def distance(a, b):
     lat1, lat2 = map(math.radians, (a["lat"], b["lat"]))
     dl = math.radians(b["lon"] - a["lon"])
@@ -30,12 +32,14 @@ class Archive:
         self.writable = True
         try:
             if self.file.exists():
+                if self.file.stat().st_size>8_000_000:raise ValueError("Oversize archive")
                 self.records = json.loads(self.file.read_text(encoding="utf8"))
                 if not isinstance(self.records, list) or not all(
                     isinstance(r, dict) for r in self.records
                 ):
                     raise ValueError
-        except (OSError, ValueError):
+                del self.records[MAX_RECORDS:]
+        except (OSError, ValueError,RecursionError):
             self.records = []
             self.writable = False
             log("Archive unreadable. Existing file preserved.", 3)
@@ -99,6 +103,7 @@ class Archive:
         }
         self.active = None
         self.records.insert(0, row)
+        del self.records[MAX_RECORDS:]
         self.log(f"Flight ended · {outcome}")
         if not self.writable:
             self.log("Flight kept in memory only. Check archive.json.", 3)
@@ -117,5 +122,11 @@ class Archive:
     def persist(self, records):
         self.file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(records, indent=2, allow_nan=False), encoding="utf8")
-        os.replace(tmp, self.file)
+        try:
+            with tmp.open("w",encoding="utf8") as stream:
+                json.dump(records[:MAX_RECORDS],stream,allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp,self.file)
+        finally:
+            tmp.unlink(missing_ok=True)

@@ -618,7 +618,9 @@ class Flight(TestCase):
         ):
             from backend import app
 
-            with TestClient(app.app) as client:
+            with TestClient(app.app,base_url="http://localhost",client=("127.0.0.1",12345)) as client:
+                self.assertEqual(client.get("/telemetry",headers={"Origin":"https://outside.invalid"}).status_code,403)
+                self.assertEqual(client.get("/telemetry",headers={"Host":"outside.invalid"}).status_code,403)
                 self.assertEqual(client.get("/health").status_code, 200)
                 self.assertEqual(
                     client.post("/v1/control/arm", json={}).status_code, 404
