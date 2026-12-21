@@ -35,3 +35,14 @@ with a trusted build. The local console stores drafts in browser storage.
 Weather and Copilot send rounded GPS coordinates to Open-Meteo. If Gemini
 is configured, submitted questions and selected telemetry and logs go to
 the provider. See [data handling](SITL.md#live-services-and-privacy).
+
+## Trust boundary
+
+Operator confirmation of isolation is required. MAVLink identity and loopback
+routing cannot prove that the sender is a simulator. Operator labels and
+session IDs are local identifiers, not proof of personal identity. All scripts
+served by the paired Pages origin share its browser trust boundary. Pair only
+on a trusted machine and use the local console for private telemetry.
+A browser telemetry timeout can stop lease renewal while UDP remains active.
+Loss of a lease or stale PX4 heartbeats stops GCS transmission. Never rely on
+this console as an independent emergency channel.

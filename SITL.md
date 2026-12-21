@@ -14,7 +14,7 @@ Open [the local console](http://localhost:8765/). The [Pages viewer](https://ass
 
 ## Build and test
 
-Use Node 24 and Python 3.12, 3.13 or 3.14. Run from the repository root. The ZIP test starts a private read-only bridge with OS-assigned loopback HTTP and UDP ports. It can run while the normal console is listening on 8765. The test prefers `frontend/dist/mare-px4.zip` if present and otherwise uses `docs/mare-px4.zip`. After changing sources, rebuild before testing them. A stale local ZIP takes precedence. The CLI, FastAPI and simulator bridge are separate entry points. The ZIP embeds the console, the receiver, the shared router, the MARE rules and the generated pymavlink common dialect. Basic monitoring and SITL control in the ZIP require only Python. Optional services are described below. Do not unzip it.
+Use Node 24 and Python 3.12, 3.13 or 3.14. Run from the repository root. ZIP tests exercise a read-only subprocess and a separate, authenticated HTTP handler with a mock MAVLink peer on OS-assigned loopback ports. It can run while the normal console is listening on 8765. The test prefers `frontend/dist/mare-px4.zip` if present and otherwise uses `docs/mare-px4.zip`. After changing sources, rebuild before testing them. A stale local ZIP takes precedence. The CLI, FastAPI and simulator bridge are separate entry points. The ZIP embeds the console, the receiver, the shared router, the MARE rules and the generated pymavlink common dialect. Basic monitoring and SITL control in the ZIP require only Python. Optional services are described below. Do not unzip it.
 
 ### WSL2 Ubuntu 24.04
 
@@ -27,16 +27,19 @@ python -m pip install -e '.[test]' 'pymavlink==2.4.50'
 python -m unittest discover -s tests -v
 npm --prefix frontend ci
 npm --prefix frontend run build
-node --test frontend/script/px4.test.mjs
-node frontend/script/geo.test.ts
+npm --prefix frontend test
+npm --prefix frontend run lint
+npm --prefix frontend run typecheck
+ruff check .
+python frontend/script/check_imports.py
 python frontend/script/bundle.py
 python frontend/script/test_px4.py -v
 sha256sum frontend/dist/mare-px4.zip
 ```
 
-After testing, maintainers can run `python frontend/script/pages.py` to refresh the static site and download in `docs/`. Commit the changed entry point, assets and ZIP together.
+After testing, maintainers can run `python frontend/script/pages.py` to refresh the static site and download in `docs/`. Run `python frontend/script/pages.py --check` to verify the complete file set. Commit the changed entry point, assets and ZIP together.
 
-If Ubuntu reports missing ensurepip, install `python3-venv` first. The frontend is `frontend/dist/index.html` plus `frontend/dist/assets/`. Use the ZIP from `frontend/dist/mare-px4.zip`. The old root `dist/` is unrelated. Rebuild the ZIP after every Vite build, since Vite clears its output directory.
+If Ubuntu reports missing ensurepip, install `python3-venv` first. The frontend is `frontend/dist/index.html` plus `frontend/dist/assets/`. Use the ZIP from `frontend/dist/mare-px4.zip`. Rebuild the ZIP after every Vite build, since Vite clears its output directory.
 
 ### Windows PowerShell
 
@@ -50,8 +53,11 @@ $python = ".\.venv-win\Scripts\python.exe"
 & $python -m unittest discover -s tests -v
 npm.cmd --prefix frontend ci
 npm.cmd --prefix frontend run build
-node --test frontend/script/px4.test.mjs
-node frontend/script/geo.test.ts
+npm.cmd --prefix frontend test
+npm.cmd --prefix frontend run lint
+npm.cmd --prefix frontend run typecheck
+& .\.venv-win\Scripts\ruff.exe check .
+& $python frontend/script/check_imports.py
 & $python frontend/script/bundle.py
 & $python frontend/script/test_px4.py -v
 Get-FileHash frontend\dist\mare-px4.zip -Algorithm SHA256
@@ -114,7 +120,7 @@ wsl.exe -d Ubuntu-24.04 -- python3 frontend/dist/mare-px4.zip --udp-port 14540 -
 | Mission Planner | Set Origin near the aircraft, add a waypoint roughly 25 m away and a destination roughly 50 m away. Each point is an airborne 5 m waypoint above home. They do not change home. Check coordinates and map scale. |
 | Upload Mission to PX4 | Expect a three-item MISSION_ACK acceptance. MARE requires 2–40 ordered points within 500 m of current position. The distance and height checks are input limits, not obstacle clearance. |
 | Start Mission | The bridge reads back the plan and checks each item before requesting Mission mode. Require an accepted ACK and Mission on a fresh heartbeat. Avoid simultaneous plan edits from other stations. |
-| Optional Pause / Abort | Pause requests Hold. Abort requests Hold and invalidates MARE's upload. Neither erases PX4 storage. Re-upload and start from Hold before the override test. Mission mode may resume at the current PX4 item. Re-upload to reset the plan. |
+| Optional Pause and Emergency Hold | Both request Hold. Test Abort separately. Abort invalidates the local upload while leaving the PX4 mission stored. |
 | Emergency RTL | Confirm RTL in telemetry. RTL can climb or switch to Land near home. If confirmation times out, inspect actual mode. Do not assume success. |
 | Emergency Land | Only over a clear simulated landing area. Confirm Land. Wait for GROUND in Telemetry. Repeat a mission with Emergency Hold to test preemption separately. |
 | Disarm | Standard Disarm requires fresh landed telemetry and armed state. Expect a disarmed heartbeat. PX4 may auto-disarm first. Do not re-arm to satisfy the test. Lock after confirming disarm. |
@@ -168,12 +174,13 @@ mavlink status
 ## Interpreting faults and coverage
 
 - The [PX4 SITL network](https://docs.px4.io/main/en/simulation/) normally routes the onboard link to UDP 14540 and the GCS link to 14550. Leave MARE on 14540 when QGroundControl owns 14550. To test the GCS link alone, close the other listener and substitute `--udp-port 14550`. MARE uses source system 245 and component 190. Do not use that identity for another GCS. Never start a second copy of the ASGI service or the CLI monitor on the same port.
-- The bridge requests SYS_STATUS, GPS_RAW_INT, SERVO_OUTPUT_RAW, NAV_CONTROLLER_OUTPUT, VFR_HUD, BATTERY_STATUS, VIBRATION, ESC_STATUS, EXTENDED_SYS_STATE, MISSION_CURRENT and GLOBAL_POSITION_INT. A positive interval ACK does not prove a signal exists. [MAVLink current](https://mavlink.io/en/messages/common.html#BATTERY_STATUS) is in centiamps. Battery 0 takes per-field precedence over fresh [SYS_STATUS](https://mavlink.io/en/messages/common.html#SYS_STATUS). The monitor accepts nonnegative discharge current, including zero, and treats -1 as unknown. Power requires voltage and current. No throttle-to-current or servo-to-RPM estimate is used.
-- The live recording saves per-phase thresholds, UTC fit time and sample count under `~/.mare/sitl-*.json` or `--state`. The key uses port, system ID, vehicle type and SYS_AUTOSTART. Use separate state directories for different simulator configurations that share those identifiers. Saving replaces the phase. Leaving the selected phase, losing the vehicle, disarming or reaching two minutes cancels the recording. HOVER takes precedence when a hover model is present and speed is below the limit.
-- Vibration requires at least ten rolling RMS observations after warmup. Power needs ten valid pairs. Sag additionally needs a current range of at least 1 A and a negative fitted voltage slope. A constant load is insufficient. Missing channels, a missing model and out-of-range predictions stay UNKNOWN. Short interior chart gaps up to two seconds are interpolated only for display. Expired telemetry is cleared.
+- The bridge requests SYS_STATUS, GPS_RAW_INT, SERVO_OUTPUT_RAW, NAV_CONTROLLER_OUTPUT, VFR_HUD, BATTERY_STATUS, VIBRATION, ESC_STATUS, EXTENDED_SYS_STATE, MISSION_CURRENT and GLOBAL_POSITION_INT. A positive interval ACK does not prove a signal exists. [MAVLink current](https://mavlink.io/en/messages/common.html#BATTERY_STATUS) is in centiamps. Battery 0 takes per-field precedence over fresh [SYS_STATUS](https://mavlink.io/en/messages/common.html#SYS_STATUS). The monitor accepts nonnegative discharge current, including zero, and treats -1 as unknown. Power and sag require a common source and sample times within 250 ms. Low current under demand is a plausibility alert. No throttle-to-current or servo-to-RPM estimate is used.
+- The live recording saves per-phase thresholds, UTC fit time and sample count under `~/.mare/sitl-*.json` or `--state`. The key uses port, system ID, vehicle type and SYS_AUTOSTART. Use separate state directories for different simulator configurations that share those identifiers. Saving updates eligible models for the selected phase. Loading, fitting and saving run outside the receiver condition. Version 2 ignores legacy baselines. Leaving the selected phase, losing the vehicle, disarming or reaching two minutes cancels the recording. HOVER takes precedence when a hover model is present and speed is below the limit.
+- PX4 acceleration uses VIBRATION Z only. X is coning in rad² and Y is gyro vibration in rad/s. Each fit requires distinct measurements spanning at least 1.5 seconds. Vibration requires ten rolling RMS observations after warmup. RPM fitting requires a complete motor set and a normalized demand span of at least 0.1. Collective throttle cannot isolate an individual motor fault. Power needs ten valid pairs. Sag additionally needs a current range of at least 1 A and a negative fitted voltage slope. A constant load is insufficient. Missing channels, a missing model and out-of-range predictions stay UNKNOWN. Short interior chart gaps up to two seconds are interpolated only for display. Expired telemetry is cleared.
 - Emergency Hold, Land and RTL interrupt local waits and transfers. They require a working PX4 link. MARE does not continuously send setpoints. It cannot revoke another offboard controller. The offboard heartbeat and mission-status warnings are proxies. A missing companion heartbeat can mean that it is not routed to this port. The operator lease expires after eight seconds without renewal. A stale heartbeat warns after two seconds and locks after three. A lost connection never triggers a deferred command on reconnect. Verify the [PX4 failsafes](https://docs.px4.io/main/en/config/safety.html) independently.
-- The router matches [command acknowledgements](https://mavlink.io/en/services/command.html) by peer, system, component, command and target when provided. It requires a new state heartbeat for flight commands. [Mission transfer](https://mavlink.io/en/services/mission.html) uses integer requests, indexed items and a final mission ACK. Simultaneous external writers, delayed duplicate ACKs and unsigned local traffic remain risks. PX4 can publish health information via events without STATUSTEXT. The UI reports available text as recent context and does not invent a cause.
-- The local audit appends UTC timestamps, nonsecret session IDs, validated parameters, results and confirmation state. It includes coordinates. Restrict file access. It is not tamper-proof. Credential and preflight checks reduce risk but do not certify flight safety.
+- The router matches [command acknowledgements](https://mavlink.io/en/services/command.html) by peer, system, component, command, generation and forward sequence progress. Flight ACKs must address MARE explicitly. The bridge requires a new state heartbeat. MAVLink ACKs lack unique transaction IDs. Ambiguous overrides remain unconfirmed and a timed-out command is fenced against ordinary reuse until reconnection. Each mission readback step allows three requests with one-second waits and a 12-second overall limit. Flight commands are never automatically retried. [Mission transfer](https://mavlink.io/en/services/mission.html) uses integer requests, indexed items and a final mission ACK. Simultaneous external writers, delayed duplicate ACKs and unsigned local traffic remain risks. PX4 can publish health information via events without STATUSTEXT. The UI reports available text as recent context and does not invent a cause.
+- The local audit appends UTC timestamps, nonsecret session IDs, link epochs, command generations, validated parameters, results and confirmation state. The checker requires a matching nonempty upload/start plan, ordered requests and confirmations, and explicit disarm with GROUND evidence. An incomplete, mixed or unconfirmed session fails verification.
+- The audit writer reserves a separate emergency slot. The intent wait budget is 500 ms for emergencies and three seconds for ordinary operations. These are admission budgets, not end-to-end response guarantees. Missing durable intent prevents dispatch. If a final write fails after confirmation, inspect PX4 independently and avoid a blind retry. Check storage and restart before ordinary commands. A late write cannot dispatch a flight command. The log may contain sensitive data. It includes coordinates. Restrict file access. It is not tamper-proof. Credential and preflight checks reduce risk but do not certify flight safety.
 
 ## Live services and privacy
 
@@ -197,10 +204,10 @@ The camera extra installs NumPy and Pillow. The [Gazebo Python bindings](https:/
 
 - The dashboard derives progress from MISSION_CURRENT, MISSION_ITEM_REACHED and plan length. ETA estimates time to the current waypoint using NAV_CONTROLLER_OUTPUT.wp_dist and horizontal speed of at least 0.5 m/s. Elapsed time starts at observed arming. PWM values are observed servo outputs. Verify PX4 output mapping before inferring motor identities.
 - Latency is [PING](https://mavlink.io/en/messages/common.html#PING) round-trip time. Packet loss is a ten-second estimate from sequence gaps on the selected autopilot stream. Late frames can fill gaps. Restarts, routing and large ambiguous jumps limit accuracy. A missing response never implies zero latency.
-- Opening Weather or Copilot with a fresh 3D fix sends latitude and longitude rounded to 0.01 degrees to [Open-Meteo](https://open-meteo.com/en/docs). A successful result is cached for eight minutes. The next eight hourly entries use UTC. Wind or gusts at 7 and 12 m/s, precipitation and weather codes drive illustrative badges. Even “Safe to Fly” grants no operational clearance and does not check airspace, terrain or actual conditions in Gazebo.
-- Copilot uses a deterministic local summary without a key or on provider failure. To opt in, install the copilot extra and set `GEMINI_API_KEY` privately in the bridge process. Optionally set `MARE_GEMINI_MODEL`. Questions, telemetry summary, warnings, weather and recent diagnostic/PX4 text go to Google when you submit a question. Treat outputs as untrusted advice. The explainer has no command tools.
-- Mission Archive records flights locally from observed arm to landing, disarm or confirmed abort. Link loss or shutdown produces an incomplete outcome. Distance is estimated from valid GPS segments. Anomalies count distinct warning transitions and PX4 warnings, suppressing rapid duplicates. Set `MARE_OPERATOR` and `MARE_MISSION_NAME` before launch to label flights. The default archive is `~/.mare/archive.json`. With `--state .mare`, use `.mare/archive.json` and `.mare/commands.jsonl` in the working directory. Run one writer per state directory.
-- Planner drafts persist in browser storage for the current origin. Always review restored points before upload. Demo flights are separate. Public pairing does not grant access to these local service endpoints.
+- Opening Weather or Copilot with a fresh 3D fix sends latitude and longitude rounded to 0.01 degrees to [Open-Meteo](https://open-meteo.com/en/docs). A successful result is cached for eight minutes. The next eight hourly entries use UTC. Wind or gusts at 7 and 12 m/s, precipitation and weather codes drive illustrative badges. The current weather badge grants no operational clearance. Forecast hours, airspace, terrain and actual Gazebo conditions are outside its calculation.
+- Copilot uses a deterministic local summary without a key or on provider failure. To opt in, install the copilot extra and set `GEMINI_API_KEY` privately in the bridge process. Optionally set `MARE_GEMINI_MODEL`. Questions, telemetry summary, warnings, weather and recent diagnostic/PX4 text go to Google when you submit a question. Only an allowed topic identifier selects a local template. Model prose is discarded. The bridge checks the snapshot again and falls back to current local facts on changes or a delay over five seconds. The explainer has no command tools.
+- Mission Archive records flights locally from observed arm to landing or disarm. Abort marks the mission while recording continues. Only the latest 500 completed records are retained. Updates coalesce into atomic snapshots. Link loss or shutdown produces an incomplete outcome. Distance is estimated from valid GPS segments. Anomalies count distinct warning transitions and PX4 warnings, suppressing rapid duplicates. Set `MARE_OPERATOR` and `MARE_MISSION_NAME` before launch to label flights. The default archive is `~/.mare/archive.json`. With `--state .mare`, use `.mare/archive.json` and `.mare/commands.jsonl` in the working directory. Run one writer per state directory.
+- Planner drafts persist in browser storage for the current origin. Always review restored points before upload. Offline CSV replay never enters the archive. Public pairing does not grant access to these local service endpoints.
 
 ## Optional FastAPI process
 
@@ -215,6 +222,6 @@ The default service omits command routes. To test the authenticated API in isola
 
 ## Verification boundary
 
-The partner and scheduling hotfix was exercised against Linux PX4 SIH 1.18.0 with NAV_DLL_ACT=2 on separate Onboard 14540 and Normal 14550 runs. Each tested an early Takeoff upload rejection, automatic Hold, three-point upload, Start, Pause, Emergency Hold, RTL, Land and Disarm. No partner mismatch or GCS-loss messages occurred during those runs. See [timing tests](tests/test_link_timing.py) for delayed disk and service checks. Scheduling on WSL under Gazebo load remains a separate acceptance test.
+Earlier partner and scheduling work was exercised against Linux PX4 SIH 1.18.0 with NAV_DLL_ACT=2 on separate Onboard 14540 and Normal 14550 runs. Each tested an early Takeoff upload rejection, automatic Hold, three-point upload, Start, Pause, Emergency Hold, RTL, Land and Disarm. No partner mismatch or GCS-loss messages occurred during those runs. See [timing tests](tests/test_link_timing.py) for delayed disk and service checks. Scheduling on WSL under Gazebo load remains a separate acceptance test.
 
 The [sanitized SIH result](tests/fixtures/sih-control.json) records a manually initialized Linux PX4 1.18.0 SIH quad on UDP 14540 with NAV_DLL_ACT set to RTL for the test. No QGroundControl or physical aircraft was involved. SIH did not publish valid current on that run. GCS traffic, ACKs, actual mode transitions, integer upload, plan readback, three AUTO.MISSION entries via command 176, Pause, emergency overrides and disarm were observed. Windows, WSL2 Gazebo, concurrent QGroundControl and hardware require separate validation. These results do not establish live-aircraft safety.

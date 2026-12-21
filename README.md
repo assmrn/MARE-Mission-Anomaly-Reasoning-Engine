@@ -1,20 +1,33 @@
 # MARE · Mission Anomaly Reasoning Engine
 
-**Not for flight-safety use, advisory only.** This package monitors one
-PX4 or ArduPilot telemetry source or replays a local log. It provides
-channel-aware anomaly indications and a local status display. It does
-not certify airworthiness, establish root cause or fly the aircraft.
+**Advisory prototype. Not for flight-safety use.** MARE is an adapter-based,
+deterministic telemetry monitor. It reads a single MAVLink source or replays
+a log. Five rules combine phase-aware statistical residuals, empirical limits
+and explicit UNKNOWN states. A residual is evidence of disagreement with a
+baseline. It cannot establish root cause, airworthiness or a fault probability.
+
+The CLI is non-actuating. The separate local PX4 SITL console offers
+safety-gated simulator commands and a constrained AI explanation layer.
+The bridge renders verified observations locally. Gemini can select an
+explanation topic. Its text never becomes telemetry or a control instruction.
+The [public console](https://assmrn.github.io/MARE-Mission-Anomaly-Reasoning-Engine/)
+supports offline drafts, synthetic CSV replay and paired read-only viewing.
+
+**Next research milestone** is domain-independent, physics-informed fault
+isolation for simulated rocket propulsion telemetry. Pressure, flow, valve
+state, thermal dynamics, operating regimes and conservation residuals need a
+separate signal contract, models and independent validation. The present
+schema, phases, rules and UI are aircraft-specific. No rocket dataset or
+rocket performance result is included.
 
 Start with [tested and untested targets](SUPPORTED_HARDWARE.md).
 Physical controllers have not been validated here. DJI and other
-non-MAVLink drones are unsupported. The older web and vision prototypes
-in the original repository are separate from this monitor. They contain
-simulated data and are excluded from the wheel and Docker image.
+non-MAVLink drones are unsupported.
 
 ## Install
 
 Use Python 3.12–3.14 for the console. The wheel and image names below describe the
-v0.1.0 release workflow. Until the release is published, build locally.
+v0.1.0 release workflow. Build locally to test this revision. Existing release tags can contain older code.
 
 ### 1. pip
 
@@ -64,7 +77,7 @@ mare --help
 From the repository root in the same WSL distribution as PX4 SITL, run
 `python3 docs/mare-px4.zip --state .mare` and open [localhost](http://localhost:8765/).
 The separate [GitHub Pages viewer](https://assmrn.github.io/MARE-Mission-Anomaly-Reasoning-Engine/)
-supports demo mode and paired read-only monitoring. The local console adds live
+supports offline replay and paired read-only monitoring. The local console adds live
 diagnostics, baseline recording, mission planning, flight history, optional
 Gazebo RGB/depth, weather and explanatory Copilot. Missing current or RPM
 stays unknown. Weather and optional Gemini use external services.
@@ -174,8 +187,11 @@ cannot create data. Use a separate folder if the device UID differs.
 Identity checks cannot reliably distinguish identical vehicles without UIDs.
 
 The schema uses discharge current in amperes, volts, percentage points,
-seconds, an indexed RPM tuple, normalized collective command and vibration
-magnitude in m/s². Missing or stale samples are unavailable. Live timestamps
+seconds, an indexed RPM tuple and normalized demand. The PX4
+[VIBRATION stream](https://github.com/PX4/PX4-Autopilot/blob/935addf1d6bec6e955b155494a52e7eb4b750eb3/src/modules/mavlink/streams/VIBRATION.hpp)
+carries separate coning (X, rad²), gyro vibration (Y, rad/s) and accelerometer
+vibration (Z, m/s²) metrics. Only Z feeds the PX4 acceleration rule.
+Version 2 baselines invalidate earlier mixed-unit fits. Recalibrate before use. Missing or stale samples are unavailable. Live timestamps
 use local monotonic reception time. Ordinary inputs expire after 1.5 seconds,
 phase after 3 seconds and all measurements after 3 seconds without heartbeat.
 This is a monitoring heuristic. It cannot detect all frozen onboard sensors.
@@ -196,7 +212,8 @@ mare calibrate --url udp://:14540 --duration 90 --state .mare/sitl
 
 Successful calibration writes nominal-N.jsonl snapshots and baselines.yaml.
 A new calibration replaces the previous fit. Each threshold has a UTC date
-and sample count. Counts refer to snapshots, which may share cached values.
+and sample count. Use strictly increasing timestamps. Repeated source times
+do not add evidence. Each per-flight phase and metric must span at least 1.5 s.
 GROUND and UNKNOWN do not train models. Ten usable samples per phase and
 metric are required. This minimum and all numerical defaults are prototype
 heuristics, without validated safety margins.
@@ -204,16 +221,16 @@ heuristics, without validated safety margins.
 | Rule | Inputs and behavior |
 |---|---|
 | Charge | Warn at or below 25% reported charge, independent of calibration. |
-| Power | Voltage × current in watts. Flag above the phase envelope. |
+| Power | Use voltage × discharge current only from the same source within 250 ms. Flag above the phase envelope. In takeoff, flight, hover or climb, ≤0.1 A with synchronous demand ≥25% is a plausibility alert even without a fit. Check sensor validity before interpreting delivery. |
 | Sag | Linear voltage versus current fit with at least 1 A span and negative slope. Flag unusually low voltage within the fitted current range. SOC changes can confound the fit. |
-| Propulsion | Per-motor RPM versus collective command, positive slope and at least 0.1 command span. Require all configured motors and stay inside the training range. Collective command is a proxy for individual motor demand. |
-| Vibration | One-second trailing RMS of the reported vibration magnitude with at least two snapshots. Different sensors and filters require separate fits. |
+| Propulsion | Per-index RPM versus aligned per-actuator commands or a separately fitted collective proxy, positive slope and at least 0.1 command span. Require all configured motors and stay inside the training range. A collective proxy cannot isolate a specific failed motor. |
+| Vibration | One-second trailing RMS of the reported acceleration metric with at least two distinct readings. Different sensors and filters require separate fits. |
 
 The upper envelope is median plus the larger of four scaled median absolute
 deviations (scale 1.4826) and a floor of 1 W or 0.05 m/s². Fits use the
 same envelope on absolute residuals with floors of 0.05 V or 100 RPM.
 The UI shows **uncalibrated: using conservative defaults** until a matching
-phase model is available. Only the charge heuristic operates without a fit.
+phase model is available. Charge and low-current plausibility operate without fits.
 Unsupported rules return UNKNOWN. Coverage is the fraction of evaluable
 rules, never a probability of safety.
 
@@ -221,6 +238,9 @@ rules, never a probability of safety.
 
 - CSV uses the exact [example header](samples/nominal.csv). time_s must
   be nondecreasing. Empty cells are unknown. Separate RPM slots with pipes.
+  An optional actuator_commands column holds normalized values separated by
+  pipes. Supply only verified matching motor order and count. A mismatched
+  command basis or incomplete set leaves the propulsion rule UNKNOWN.
 - PX4 .ulg or .ulog supports the first battery_status, esc_status,
   vehicle_land_detected, vehicle_thrust_setpoint and vehicle_imu_status
   instances. Command is negative body-Z thrust for compatible multicopters.
@@ -232,6 +252,16 @@ rules, never a probability of safety.
 - Live command is VFR_HUD throttle divided by 100. EXTENDED_SYS_STATE
   provides coarse phase. Missing phase can prevent calibration. ESC feedback
   depends on stack, firmware and installed dialect. See the support matrix.
+
+## Verification and publishing
+
+Use [SITL.md](SITL.md) to build the standalone ZIP. Run
+`python frontend/script/pages.py --check` to compare every built asset,
+ZIP input and published byte with the checked-in distribution. The
+[monitor workflow](.github/workflows/monitor.yml) deploys verified
+`docs/` on pushes to main after tests and the container smoke check.
+Set **Settings → Pages → Build and deployment → Source → GitHub Actions**.
+Do not publish from the historical mare-pages branch.
 
 ## References and development
 
