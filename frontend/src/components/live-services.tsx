@@ -332,9 +332,9 @@ function Copilot() {
           </Button>
         </form>
         <p className="mt-3 text-xs text-muted-foreground">
-          Uses local rules unless Gemini is configured on the bridge. With
-          Gemini enabled, your question and selected telemetry and log context
-          go to Google.
+          The bridge renders all measurements and rules. Gemini can select a
+          topic. With Gemini enabled, your question and selected telemetry and
+          log context go to Google.
         </p>
       </Panel>
     </div>

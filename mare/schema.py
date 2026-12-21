@@ -68,9 +68,17 @@ class Telemetry:
         ct = self.time_s if self.current_time_s is None else self.current_time_s
         if abs(vt - ct) > MAX_PAIR_SKEW:
             return None
-        return self.voltage_v * self.current_a
+        result = self.voltage_v * self.current_a
+        return result if numeric(result) else None
 
     def __post_init__(self):
+        if not numeric(self.time_s) or self.time_s < 0 or self.phase not in PHASES:
+            raise ValueError("invalid time or phase")
+        if not all(
+            isinstance(source, str) and source.strip()
+            for source in (self.voltage_source, self.current_source)
+        ):
+            raise ValueError("missing battery provenance")
         for stamp in (
             self.voltage_time_s,
             self.current_time_s,
@@ -82,8 +90,6 @@ class Telemetry:
                 not numeric(stamp) or not 0 <= stamp <= self.time_s
             ):
                 raise ValueError("invalid source time")
-        if not numeric(self.time_s) or self.time_s < 0 or self.phase not in PHASES:
-            raise ValueError("invalid time or phase")
         for key in CHANNELS:
             x = getattr(self, key)
             if x is None:
@@ -163,6 +169,8 @@ class Cache:
 
     def battery(self, t, m, mv):
         """Each fresh pack-0 field has priority over its independent SYS fallback."""
+        if t < self.batteries.get(m.get_type(), (-1, {}))[0]:
+            return
         self.batteries[m.get_type()] = (
             t,
             {
