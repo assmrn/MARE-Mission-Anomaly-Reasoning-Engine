@@ -99,7 +99,7 @@ class CLI(unittest.TestCase):
             self.assertEqual(records[12]["assessment"]["rules"]["propulsion"], "ALERT")
 
     def test_one_file_plugin_from_contributing(self):
-        import mare.adapters as adapters
+        from mare import adapters
 
         example = (
             Path("CONTRIBUTING.md")
@@ -109,7 +109,9 @@ class CLI(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "lab.py").write_text(example)
-            with patch.object(adapters, "__path__", [*adapters.__path__, tmp]):
-                with adapters.select("fixture", "lab") as adapter:
-                    self.assertEqual(adapter.discover(1)["channels"], ["remaining_pct"])
-                    self.assertEqual(next(adapter.samples()).remaining_pct, 22)
+            with (
+                patch.object(adapters, "__path__", [*adapters.__path__, tmp]),
+                adapters.select("fixture", "lab") as adapter,
+            ):
+                self.assertEqual(adapter.discover(1)["channels"], ["remaining_pct"])
+                self.assertEqual(next(adapter.samples()).remaining_pct, 22)

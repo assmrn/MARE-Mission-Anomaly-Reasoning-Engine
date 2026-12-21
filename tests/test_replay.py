@@ -1,6 +1,6 @@
-from dataclasses import replace
 import struct
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 

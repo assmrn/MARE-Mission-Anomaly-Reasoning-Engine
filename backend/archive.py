@@ -6,8 +6,8 @@ import os
 from datetime import UTC, datetime
 from uuid import uuid4
 
+MAX_RECORDS = 500
 
-MAX_RECORDS=500
 
 def distance(a, b):
     lat1, lat2 = map(math.radians, (a["lat"], b["lat"]))
@@ -32,14 +32,15 @@ class Archive:
         self.writable = True
         try:
             if self.file.exists():
-                if self.file.stat().st_size>8_000_000:raise ValueError("Oversize archive")
+                if self.file.stat().st_size > 8_000_000:
+                    raise ValueError("Oversize archive")
                 self.records = json.loads(self.file.read_text(encoding="utf8"))
                 if not isinstance(self.records, list) or not all(
                     isinstance(r, dict) for r in self.records
                 ):
                     raise ValueError
                 del self.records[MAX_RECORDS:]
-        except (OSError, ValueError,RecursionError):
+        except (OSError, ValueError, RecursionError):
             self.records = []
             self.writable = False
             log("Archive unreadable. Existing file preserved.", 3)
@@ -54,18 +55,18 @@ class Archive:
             self.started = now
             self.airborne = False
             self.previous = None
-            self.active = dict(
-                id=uuid4().hex,
-                name=os.getenv("MARE_MISSION_NAME")
+            self.active = {
+                "id": uuid4().hex,
+                "name": os.getenv("MARE_MISSION_NAME")
                 or f"PX4 system {vehicle['system_id']} · flight {len(self.records) + 1}",
-                date=datetime.now(UTC).isoformat(),
-                operator=os.getenv("MARE_OPERATOR")
+                "date": datetime.now(UTC).isoformat(),
+                "operator": os.getenv("MARE_OPERATOR")
                 or os.getenv("USERNAME")
                 or os.getenv("USER")
                 or "Local operator",
-                distance_m=0.0,
-                anomalies=0,
-            )
+                "distance_m": 0.0,
+                "anomalies": 0,
+            }
             self.log("Recording " + self.active["name"])
         self.armed = armed
         if not self.active:
@@ -123,10 +124,10 @@ class Archive:
         self.file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.file.with_suffix(".tmp")
         try:
-            with tmp.open("w",encoding="utf8") as stream:
-                json.dump(records[:MAX_RECORDS],stream,allow_nan=False)
+            with tmp.open("w", encoding="utf8") as stream:
+                json.dump(records[:MAX_RECORDS], stream, allow_nan=False)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(tmp,self.file)
+            os.replace(tmp, self.file)
         finally:
             tmp.unlink(missing_ok=True)

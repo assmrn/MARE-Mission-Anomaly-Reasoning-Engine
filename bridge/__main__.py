@@ -8,10 +8,10 @@ import sys
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-if sys.version_info < (3, 11):
+if sys.version_info < (3, 11):  # noqa: UP036 - standalone zip skips pip version checks
     sys.exit("MARE requires Python 3.11 or newer.")
-from backend.runtime import Runtime
 from backend.camera import MIME
+from backend.runtime import Runtime
 
 PUBLIC = "https://assmrn.github.io"
 HOST = "127.0.0.1"
@@ -23,8 +23,8 @@ class Handler(BaseHTTPRequestHandler):
     def handle(self):
         try:
             super().handle()
-        except (BrokenPipeError,ConnectionResetError,TimeoutError):
-            self.close_connection=True
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
 
     def log_message(self, *args):
         pass
@@ -35,11 +35,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, code, body=b"", mime="text/plain"):
         try:
-            self.send_reply(code,body,mime)
-        except (BrokenPipeError,ConnectionResetError,TimeoutError):
-            self.close_connection=True
+            self.send_reply(code, body, mime)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
 
-    def send_reply(self,code,body,mime):
+    def send_reply(self, code, body, mime):
         self.send_response(code)
         if self.path == "/" and code == 200:
             self.send_header(
@@ -164,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(413)
             p = json.loads(self.rfile.read(n))
             json.dumps(p, allow_nan=False)
-        except (ValueError, RecursionError,OverflowError):
+        except (ValueError, RecursionError, OverflowError):
             return self.reply(400)
         if self.path in ("/v1/calibrate", "/api/copilot/chat"):
             if not self.viewer():
@@ -245,7 +245,7 @@ def main():
                     )
             if args.test_ports:
                 # Both sockets remain bound while the test client learns their ports.
-                print(json.dumps(dict(http=port, udp=runtime.rx.port)), flush=True)
+                print(json.dumps({"http": port, "udp": runtime.rx.port}), flush=True)
             else:
                 print(
                     f"Open http://localhost:{HTTP_PORT}/ in your browser. Locked by default. SITL only."

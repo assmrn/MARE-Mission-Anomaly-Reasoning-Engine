@@ -1,5 +1,7 @@
 """Add CRC-checked receive support for dialects missing ESC_STATUS."""
+
 import struct
+
 
 def register(mav):
     # Some pymavlink releases predate common.xml #291. Register only the
@@ -11,8 +13,8 @@ def register(mav):
             id = 291
             msgname = "ESC_STATUS"
             unpacker = struct.Struct("<Q4i4f4fB")
-            orders = [4, 0, 1, 2, 3]
-            lengths = [1, 4, 4, 4, 1]
+            orders = (4, 0, 1, 2, 3)
+            lengths = (1, 4, 4, 4, 1)
             crc_extra = 10
 
             def __init__(self, index, time_usec, rpm, voltage, current):
@@ -21,4 +23,3 @@ def register(mav):
                 self.rpm = rpm
 
         mav.mavlink_map[291] = EscStatus
-
