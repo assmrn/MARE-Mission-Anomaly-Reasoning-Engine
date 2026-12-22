@@ -41,6 +41,25 @@ PARAMS = {
 MOTORS = {2: 4, 13: 6, 14: 8, 15: 3}
 
 
+def udp_bind_host(host):
+    if host is None:
+        return "127.0.0.1"
+    if ":" in host:
+        raise ValueError("UDP bind requires an IPv4 interface or hostname")
+    try:
+        address = socket.inet_aton(host)
+    except OSError:
+        # Resolve once and bind the numeric result. A name can also resolve
+        # to an unspecified address, so apply the same check to both paths.
+        address = socket.inet_aton(socket.gethostbyname(host))
+    if address == bytes(4):
+        raise ValueError(
+            "UDP wildcard bind is disabled. Omit the host for loopback "
+            "or specify an IPv4 interface."
+        )
+    return socket.inet_ntoa(address)
+
+
 class Wire:
     def __init__(self, url, timeout):
         u = urlsplit(url)
@@ -59,12 +78,13 @@ class Wire:
                 device, int(baud), timeout=timeout, write_timeout=timeout
             )
         elif self.kind == "udp" and u.port and not u.path:
+            host = udp_bind_host(u.hostname)
+            # Keep the socket port explicitly numeric. The split URL itself
+            # can contain a wildcard string, which cannot be a port.
+            port = int(u.port)
             self.io = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                if not u.hostname or u.hostname == "0.0.0.0":
-                    self.io.bind(("127.0.0.1", u.port))
-                else:
-                    self.io.bind((u.hostname, u.port))
+                self.io.bind((host, port))
             except OSError:
                 self.io.close()
                 raise

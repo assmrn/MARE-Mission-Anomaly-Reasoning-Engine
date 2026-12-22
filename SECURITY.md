@@ -8,6 +8,10 @@ identity checks reduce accidental mixing and cannot authenticate a vehicle.
 The standalone monitor starts no HTTP service. Live discovery requests
 parameters, version and stream intervals. Changing message rates uses link
 bandwidth. Use offline replay if you need strictly passive operation.
+The CLI listens on IPv4 loopback when the UDP host is omitted. It rejects
+IPv4 wildcard addresses, including alternate spellings and resolved names,
+and IPv6 literals. Specifying a concrete local IPv4 interface allows
+incoming UDP packets from hosts that can reach that interface.
 
 The [local SITL console](SITL.md) runs a separate loopback-only bridge.
 Keep it off public interfaces and never proxy a real aircraft to it.

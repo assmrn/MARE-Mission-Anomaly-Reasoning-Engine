@@ -32,7 +32,16 @@ class Release(unittest.TestCase):
             any(step.get("with", {}).get("path") == "docs" for step in pages["steps"])
         )
         self.assertEqual(pages["permissions"]["contents"], "read")
+        self.assertEqual(pages["permissions"]["actions"], "read")
         self.assertNotIn("pages", jobs["test"].get("permissions", {}))
+        steps = pages["steps"]
+        upload = next(i for i, step in enumerate(steps) if step.get("id") == "upload")
+        release = next(i for i, step in enumerate(steps) if step.get("id") == "release")
+        self.assertLess(upload, release)
+        self.assertEqual(
+            steps[release]["env"]["PAGES_ARTIFACT_ID"],
+            "${{ steps.upload.outputs.artifact_id }}",
+        )
 
     def test_fresh_checkout_zip_and_stale_asset_detection(self):
         with TemporaryDirectory() as root:
