@@ -18,6 +18,7 @@ For example, save the following as `mare/adapters/lab.py`.
 ```python
 from mare.schema import Telemetry, TelemetryAdapter
 
+
 class LabAdapter(TelemetryAdapter):
     name = "lab"
 

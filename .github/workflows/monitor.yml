@@ -35,6 +35,8 @@ jobs:
       - run: npm --prefix frontend test
       - run: npm --prefix frontend run lint
       - run: npm --prefix frontend run typecheck
+      - if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: node --test .github/scripts/deploy-pages.test.cjs
       - run: npm --prefix frontend run build
       - run: python frontend/script/bundle.py
       - run: python frontend/script/test_px4.py -v
@@ -108,10 +110,14 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [test, container]
     runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      PAGES_ARTIFACT_NAME: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
     concurrency:
       group: github-pages
       cancel-in-progress: false
     permissions:
+      actions: read
       contents: read
       pages: write
       id-token: write
@@ -121,10 +127,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - id: upload
+        uses: actions/upload-pages-artifact@v4
         with:
+          name: ${{ env.PAGES_ARTIFACT_NAME }}
           path: docs
-      - name: Confirm this build is still main
-        run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
       - id: release
-        uses: actions/deploy-pages@v4
+        name: Deploy verified artifact by ID
+        uses: actions/github-script@v8
+        env:
+          PAGES_ARTIFACT_ID: ${{ steps.upload.outputs.artifact_id }}
+        with:
+          script: |
+            const deploy = require('./.github/scripts/deploy-pages.cjs');
+            await deploy({
+              github, context, core,
+              artifactId: process.env.PAGES_ARTIFACT_ID,
+              artifactName: process.env.PAGES_ARTIFACT_NAME,
+            });

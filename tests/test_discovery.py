@@ -150,16 +150,42 @@ class Discovery(unittest.TestCase):
         self.assertFalse(next(a.samples()).channels())
 
     def test_udp_defaults_to_loopback_and_respects_explicit_bind(self):
-        for host in ("", "0.0.0.0", "192.0.2.7"):
+        for host, want in (("", "127.0.0.1"), ("192.0.2.7", "192.0.2.7")):
             with (
                 self.subTest(host=host),
                 patch("mare.adapters.live.socket.socket") as opened,
             ):
                 wire = Wire(f"udp://{host}:14540", 1)
-                opened.return_value.bind.assert_called_once_with(
-                    ("127.0.0.1" if host in ("", "0.0.0.0") else host, 14540)
-                )
+                opened.return_value.bind.assert_called_once_with((want, 14540))
                 wire.close()
+
+        for host in ("0.0.0.0", "0", "0.0", "0x0", "000.0.0.0", "[::]", "[::1]"):
+            with (
+                self.subTest(host=host),
+                patch("mare.adapters.live.socket.socket") as opened,
+                self.assertRaisesRegex(ValueError, "wildcard bind|requires an IPv4"),
+            ):
+                Wire(f"udp://{host}:14540", 1)
+            opened.assert_not_called()
+
+    def test_udp_validates_resolved_address_before_binding(self):
+        for address in ("0.0.0.0", "192.0.2.7"):
+            with (
+                self.subTest(address=address),
+                patch(
+                    "mare.adapters.live.socket.gethostbyname", return_value=address
+                ) as resolve,
+                patch("mare.adapters.live.socket.socket") as opened,
+            ):
+                if address == "0.0.0.0":
+                    with self.assertRaisesRegex(ValueError, "wildcard bind"):
+                        Wire("udp://telemetry.example:14540", 1)
+                    opened.assert_not_called()
+                else:
+                    wire = Wire("udp://telemetry.example:14540", 1)
+                    opened.return_value.bind.assert_called_once_with((address, 14540))
+                    wire.close()
+                resolve.assert_called_once_with("telemetry.example")
 
     def test_udp_discovery(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as source:

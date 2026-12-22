@@ -121,9 +121,11 @@ mare connect --url udp://:14540 --state .mare/sitl --dashboard .mare/sitl/status
 
 The first command prints observed messages, missing channels and the YAML
 profile. The second writes JSON lines until Ctrl+C. Open the status file
-locally. A blank UDP host binds to IPv4 loopback (`127.0.0.1`). For a
-trusted external telemetry source, specify the receiving interface address
-explicitly and restrict inbound traffic with the host firewall. Each heartbeat
+locally. A blank UDP host binds to IPv4 loopback (`127.0.0.1`). Explicit
+wildcards such as `0.0.0.0` and `0`, names resolving to an IPv4 wildcard,
+and IPv6 literals are rejected. For a trusted external telemetry source,
+specify the receiving IPv4 interface address and restrict inbound traffic
+with the host firewall. Each heartbeat
 and observation window defaults to five seconds. Increase `--timeout` on
 slow links. A missing heartbeat fails the command. Reconnect after a
 transport interruption or after enabling additional streams.
