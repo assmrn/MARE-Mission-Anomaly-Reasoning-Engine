@@ -187,6 +187,16 @@ class Discovery(unittest.TestCase):
                     wire.close()
                 resolve.assert_called_once_with("telemetry.example")
 
+    def test_udp_invalid_ports_fail_before_opening_socket(self):
+        for port in ("", "0", "65536", "0.0.0.0"):
+            with (
+                self.subTest(port=port),
+                patch("mare.adapters.live.socket.socket") as opened,
+                self.assertRaises(ValueError),
+            ):
+                Wire(f"udp://127.0.0.1:{port}", 1)
+            opened.assert_not_called()
+
     def test_udp_discovery(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as source:
             source.bind(("127.0.0.1", 0))

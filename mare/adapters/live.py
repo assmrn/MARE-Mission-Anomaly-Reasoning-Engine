@@ -79,9 +79,12 @@ class Wire:
             )
         elif self.kind == "udp" and u.port and not u.path:
             host = udp_bind_host(u.hostname)
+            # Keep the socket port explicitly numeric. The split URL itself
+            # can contain a wildcard string, which cannot be a port.
+            port = int(u.port)
             self.io = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                self.io.bind((host, u.port))
+                self.io.bind((host, port))
             except OSError:
                 self.io.close()
                 raise
